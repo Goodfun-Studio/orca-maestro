@@ -46,6 +46,9 @@
   ul { margin: 4px 0; padding-left: 18px; }
   code { font-size: 11px; background: var(--orca-muted, #f3f4f6); padding: 1px 4px; border-radius: 3px; }
   .tiny { font-size: 11px; }
+  .block { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--orca-border, #eee); }
+  .blockTitle { font-size: 10px; letter-spacing: .06em; text-transform: uppercase;
+                color: var(--orca-muted-foreground, #777); margin-bottom: 6px; }
 </style>
 </head>
 <body>
@@ -237,22 +240,32 @@ function renderOrgs() {
       .concat(unbound.map((b) => `<option value="${b.botId}">${esc(b.botName || b.botId)}${b.bound ? '（已在别处）' : ''}</option>`))
       .join('')
 
+    const agentOpts = ['pi', 'claude', 'codex']
+      .map((a) => `<option value="${a}" ${a === o.agent ? 'selected' : ''}>${a}</option>`).join('')
+
     return `<div class="org ${o.masterBotId ? '' : 'is-masterless'}">
       <div style="font-weight:600">${esc(o.name)}${o.masterBotId ? '' : ' <span class="pill" style="background:#dc2626">无 master</span>'}</div>
       <div class="tiny muted">${esc(o.projectName)}</div>
-      <div class="row" style="margin-top:6px">
-        <select onchange="setMaster('${o.orgId}', this.value)">
-          ${masterOpts}
-        </select>
-        <select style="max-width:90px" onchange="setMaster('${o.orgId}', undefined, this.value)">
-          ${['pi','claude','codex'].map((a) => `<option value="${a}" ${a === o.agent ? 'selected' : ''}>${a}</option>`).join('')}
-        </select>
+
+      <div class="block">
+        <div class="blockTitle">Master（只能有一个）</div>
+        <div class="row">
+          <select id="mst-${o.orgId}">${masterOpts}</select>
+          <select id="mag-${o.orgId}" style="max-width:90px">${agentOpts}</select>
+          <button class="primary" style="padding:4px 10px" onclick="bindMaster('${o.orgId}')">确认绑定</button>
+        </div>
+        <div id="mmsg-${o.orgId}" class="tiny"></div>
       </div>
-      ${workers}
-      <div class="row" style="margin-top:6px">
-        <select id="add-${o.orgId}">${candOpts}</select>
-        <select id="role-${o.orgId}" style="max-width:110px">${roleOpts}</select>
-        <button style="padding:4px 8px" onclick="addWorker('${o.orgId}')">加入</button>
+
+      <div class="block">
+        <div class="blockTitle">Worker${o.workers.length ? `（${o.workers.length}）` : ''}</div>
+        ${workers}
+        <div class="row" style="margin-top:6px">
+          <select id="add-${o.orgId}">${candOpts}</select>
+          <select id="role-${o.orgId}" style="max-width:110px">${roleOpts}</select>
+          <button style="padding:4px 10px" onclick="addWorker('${o.orgId}')">确认添加</button>
+        </div>
+        <div id="wmsg-${o.orgId}" class="tiny"></div>
       </div>
     </div>`
   }).join('')
@@ -264,31 +277,40 @@ function renderOrgSelects() {
   $('tOrg').innerHTML = opts || '<option value="">没有组织</option>'
 }
 
-window.setMaster = async (orgId, masterBotId, agent) => {
+window.bindMaster = async (orgId) => {
+  const sel = $('mst-' + orgId)
+  const agent = $('mag-' + orgId).value
+  const masterBotId = sel.value
+  if (!masterBotId) {
+    msg($('mmsg-' + orgId), '先选一个 bot 再确认', 'err')
+    return
+  }
+  const bot = state.bots.find((b) => b.botId === masterBotId)
   try {
-    const org = state.orgs.find((o) => o.orgId === orgId) || {}
-    const useMaster = masterBotId === undefined ? org.masterBotId || '' : masterBotId
-    const bot = state.bots.find((b) => b.botId === useMaster)
     await req('orgs.setMaster', {
       orgId,
-      name: org.name || '',
-      masterBotId: useMaster,
+      name: (state.orgs.find((o) => o.orgId === orgId) || {}).name || '',
+      masterBotId,
       masterBotName: bot?.botName || '',
-      agent: agent || org.agent || 'pi',
+      agent,
     })
+    msg($('mmsg-' + orgId), `已绑定 ${bot?.botName || masterBotId} 为 master`, 'ok')
     await refreshOrgs()
-  } catch (e) { alert('设置失败：' + e.message) }
+  } catch (e) {
+    msg($('mmsg-' + orgId), '绑定失败：' + e.message)
+  }
 }
 
 window.addWorker = async (orgId) => {
   const botId = $('add-' + orgId).value
   const role = $('role-' + orgId).value
-  if (!botId) return alert('先选一个 bot')
-  if (!role) return alert('先选角色')
+  if (!botId) return msg($('wmsg-' + orgId), '先选一个 bot', 'err')
+  if (!role) return msg($('wmsg-' + orgId), '先选角色', 'err')
   try {
     await req('orgs.addWorker', { orgId, botId, role })
     await refreshOrgs()
-  } catch (e) { alert('加入失败：' + e.message) }
+    msg($('wmsg-' + orgId), '已加入', 'ok')
+  } catch (e) { msg($('wmsg-' + orgId), '加入失败：' + e.message) }
 }
 
 window.removeWorker = async (botId) => {
