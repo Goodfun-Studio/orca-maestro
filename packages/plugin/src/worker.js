@@ -31,6 +31,64 @@ async function ledger() {
   }
 }
 
+// Orca CLI：插件 worker 有完整 Node 权限，用它拿真实 bot 列表 / 提议新 bot
+const ORCA_BIN_CANDIDATES = [
+  process.env.ORCA_CLI,
+  '/Applications/Orca.app/Contents/Resources/bin/orca',
+].filter(Boolean)
+
+async function orcaCli(args, timeoutMs = 20000) {
+  const { execFile } = await import('node:child_process')
+  const bins = [...ORCA_BIN_CANDIDATES, 'orca']
+  let lastErr
+  for (const bin of bins) {
+    try {
+      return await new Promise((resolve, reject) => {
+        execFile(bin, args, { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 }, (err, stdout) => {
+          if (err) return reject(err)
+          try {
+            resolve(JSON.parse(stdout))
+          } catch {
+            resolve({ raw: stdout })
+          }
+        })
+      })
+    } catch (err) {
+      lastErr = err
+    }
+  }
+  throw lastErr
+}
+
+/** Orca 里真实的 bot 列表（形状做防御式映射，不同版本字段可能不同） */
+async function listOrcaBots() {
+  try {
+    const res = await orcaCli(['bot', 'list', '--json'])
+    const bots = res?.result?.bots ?? res?.bots ?? []
+    return bots.map((b) => ({
+      botId: b.id ?? b.botId ?? b.name,
+      botName: b.name ?? b.displayName ?? b.id,
+      purpose: b.purpose ?? b.specialty ?? b.description ?? '',
+      agent: b.agent ?? '',
+      exists: true,
+    }))
+  } catch (err) {
+    return []
+  }
+}
+
+/** 读 roles/*.md 的可用角色 */
+async function listRoles() {
+  const { readdir } = await import('node:fs/promises')
+  try {
+    const dir = new URL('../roles/', import.meta.url).pathname
+    const files = await readdir(dir)
+    return files.filter((f) => f.endsWith('.md')).map((f) => f.replace(/\.md$/, ''))
+  } catch {
+    return []
+  }
+}
+
 async function ledgerStatus() {
   try {
     const port = (await readFile(join(LEDGER_DIR, 'port'), 'utf-8')).trim()
@@ -69,7 +127,7 @@ async function startLedgerProcess() {
 // 派活：workspace.create + 写标记文件（agent.launch 不能注入 env）
 // ============================================================
 
-async function dispatchLine(orca, { projectId, topicId, lineId, workerId, role, spec, acceptance, agent }) {
+async function dispatchLine(orca, { projectId, topicId, lineId, botId, botName, role, spec, acceptance, agent }) {
   const l = await ledger()
 
   // 1. 台账建线 → 拿 per-dispatch token
@@ -78,7 +136,8 @@ async function dispatchLine(orca, { projectId, topicId, lineId, workerId, role, 
     body: JSON.stringify({
       id: lineId,
       topicId,
-      workerId,
+      botId,
+      botName,
       role,
       spec,
       acceptance,
@@ -86,8 +145,19 @@ async function dispatchLine(orca, { projectId, topicId, lineId, workerId, role, 
     }),
   })
 
-  // 2. 建 worktree 并拉起 agent（prompt 里告知 lineId）
+  // 2. 读角色人格（roles/<role>.md），随 prompt 一起注入
+  let soul = ''
+  if (role) {
+    try {
+      soul = await readFile(new URL(`../roles/${role}.md`, import.meta.url).pathname, 'utf-8')
+    } catch {
+      soul = ''
+    }
+  }
+
+  // 3. 建 worktree 并拉起 agent（prompt 里告知 lineId）
   const prompt = [
+    soul ? `## 你的身份\n\n你以 **${botName || botId}**（角色：${role}）的身份工作。\n\n${soul}` : '',
     `## 任务（line: ${lineId}）`,
     spec,
     '',
@@ -98,7 +168,7 @@ async function dispatchLine(orca, { projectId, topicId, lineId, workerId, role, 
     `完成或卡住后，必须调用 MCP 工具 \`maestro_report\`（lineId="${lineId}"）。`,
     '不回报即视为未完成，这条线会一直停在 running。',
     'summary 不能为空，evidence 用绝对路径，commands 写你实际跑过的命令。',
-  ].join('\n')
+  ].filter(Boolean).join('\n')
 
   const ws = await orca.host.call('workspace.create', {
     projectId,
@@ -107,7 +177,7 @@ async function dispatchLine(orca, { projectId, topicId, lineId, workerId, role, 
     prompt,
   })
 
-  // 3. 找到 worktree 路径，写入标记文件供 MCP server 认领身份
+  // 4. 找到 worktree 路径，写入标记文件供 MCP server 认领身份
   const list = await orca.host.call('workspace.list', {})
   const row = list.workspaces.find((w) => w.id === ws.workspaceId)
 
@@ -126,7 +196,7 @@ async function dispatchLine(orca, { projectId, topicId, lineId, workerId, role, 
     await writeFile(join(markerDir, '.gitignore'), '*\n').catch(() => {})
   }
 
-  // 4. 台账补 dispatch 信息
+  // 5. 台账补 dispatch 信息
   await l.call(`/topic/${topicId}/line/${lineId}/dispatch`, {
     method: 'POST',
     body: JSON.stringify({
@@ -173,23 +243,58 @@ export default async function activate(orca) {
     return { projects: res.projects.filter((p) => p.kind === 'git') }
   })
 
-  // Worker 清单
-  orca.panels.handle('workers.list', async () => {
+  // Bot：Orca 真实 bot + 台账绑定（kind/role）合并后给面板
+  orca.panels.handle('bots.list', async () => {
     const l = await ledger()
-    return await l.call('/workers')
+    const [{ bots: bindings }, realBots, roles] = await Promise.all([
+      l.call('/bots'),
+      listOrcaBots(),
+      listRoles(),
+    ])
+    const byId = new Map(realBots.map((b) => [b.botId, b]))
+    // 真实 bot 优先，台账里多出来的（还没创建/已删除的绑定）标 pending
+    const merged = realBots.map((b) => {
+      const bind = bindings.find((x) => x.botId === b.botId)
+      return { ...b, kind: bind?.kind ?? '', role: bind?.role ?? '', bound: !!bind }
+    })
+    for (const bind of bindings) {
+      if (!byId.has(bind.botId)) {
+        merged.push({
+          botId: bind.botId,
+          botName: bind.botName || bind.botId,
+          purpose: bind.purpose || '',
+          kind: bind.kind,
+          role: bind.role,
+          bound: true,
+          exists: false,
+        })
+      }
+    }
+    return { bots: merged, roles }
   })
 
-  orca.panels.handle('workers.add', async ({ botId, role, description }) => {
+  // 绑定：给一个 bot 规定 kind（master/worker）和 role
+  orca.panels.handle('bots.bind', async ({ botId, botName, kind, role, purpose }) => {
     const l = await ledger()
-    return await l.call('/worker', {
+    return await l.call('/bot', {
       method: 'POST',
-      body: JSON.stringify({ botId, role, description: description || '' }),
+      body: JSON.stringify({ botId, botName: botName || '', kind, role, purpose: purpose || '' }),
     })
   })
 
-  orca.panels.handle('workers.remove', async ({ botId }) => {
+  orca.panels.handle('bots.unbind', async ({ botId }) => {
     const l = await ledger()
-    return await l.call(`/worker/${encodeURIComponent(botId)}`, { method: 'DELETE' })
+    return await l.call(`/bot/${encodeURIComponent(botId)}`, { method: 'DELETE' })
+  })
+
+  // 提议新 bot（Orca 规定只能提议，由你在 Orca 里点“创建”）
+  orca.panels.handle('bots.propose', async ({ name, purpose, agent, template }) => {
+    const args = ['bot', 'create', '--offer', '--name', name, '--purpose', purpose]
+    if (agent) args.push('--agent', agent)
+    if (template) args.push('--template', template)
+    args.push('--json')
+    const res = await orcaCli(args)
+    return res?.result ?? res
   })
 
   // 话题
@@ -228,7 +333,7 @@ export default async function activate(orca) {
       const result = await dispatchLine(orca, input)
       await orca.host.call('notifications.show', {
         title: 'Maestro',
-        body: `已派活 ${input.lineId} → ${input.workerId}`,
+        body: `已派活 ${input.lineId} → ${input.botName || input.botId}`,
       })
       return { ok: true, ...result }
     } catch (err) {

@@ -51,9 +51,28 @@ orca plugin open local.maestro --panel board
 ### 1. Ledger
 绿点=运行中（显示端口），红点=未运行。「启动/停止」直接控制守护进程，5 秒轮询。
 
-### 2. Worker 清单
-先注册才能派活。填 `bot id`（如 `worker-fe`）+ `角色`（如 `frontend-dev`，对应
-`roles/<role>.md` 人格文件），点注册。清单存在台账里，所有平台共用。
+### 2. Bots
+
+面板里的"身份"是 **Orca 里的真实 bot**，不是角色。角色（persona）只是挂在 bot 上的一个属性。
+
+- 列表来自 `orca bot list`，显示 bot 名 + 它在 Orca 里的职责（specialty）+ 绑定状态
+- 每个 bot 右侧两个下拉：
+  - **kind**：`master` / `worker`（派活下拉只列已绑定为 worker 的 bot）
+  - **role**：对应 `roles/<role>.md`，派活时把这份人格注入 prompt
+- 「提议 bot」：填名字 + 职责（写进它 SOUL.md 首行）+ agent，提交后 **Orca 会给你一张卡片，
+  你点"创建"才真的建**。Orca 不允许程序静默造 bot，这条限制我们不改。
+- 「解绑」只删台账里的绑定，不动 Orca 里的 bot
+
+内置角色：
+
+| role | 用途 |
+|---|---|
+| `frontend-dev` | 前端实现，强调测试覆盖与可验证证据 |
+| `backend-dev` | 接口/数据/迁移，强调错误可分辨与回滚 |
+| `code-reviewer` | 只评不改，意见必须落到 file:line 并说明理由 |
+| `tester` | 产出证据而非结论，跳过/超时的用例不算通过 |
+
+新增角色：直接往 `roles/` 放一个 `<role>.md`，面板会自动出现。
 
 ### 3. 新建话题
 - **目标**：一句话
@@ -64,7 +83,7 @@ orca plugin open local.maestro --panel board
 > `SessionRow.spec.tsx 覆盖该项、vitest 通过` 可以。
 
 ### 4. 派活
-选话题 → 填线 ID（如 `line-ui`）→ 选 worker → 选项目 → 选 agent → 写任务 → 写本线验收标准 → 派活。
+选话题 → 填线 ID（如 `line-ui`）→ 选 bot（只列 worker）→ 选项目 → 选 agent → 写任务 → 写本线验收标准 → 派活。
 
 派活后：
 
@@ -128,6 +147,7 @@ worktree 里的标记文件，这也是上面改用相对路径 MCP 的另一个
   undefined (reading 'prototype')`），与本插件无关。面板里 agent 默认选 `pi`。
 - 插件系统仍是 Alpha，Host API 会随版本演进；manifest 里钉了 `engines.orca >= 1.4.291`。
 - 面板不能往终端里打字，只有插件 worker 有 `terminal:send`；所以面板只做「派活 + 判决」，不介入对话。
+- bot 的创建必须经 Orca 的确认卡片，面板只能"提议"。
 - 台账是文件，理论上同 UID 的进程能绕过 API 直接改。per-dispatch token 只保证**跨线**不可写；
   真要封死得靠容器隔离。
 

@@ -25,7 +25,9 @@ const TopicSchema = z.object({
 const LineSchema = z.object({
   id: z.string(),
   topicId: z.string(),
-  workerId: z.string().optional(),  // 分配给哪个 worker bot
+  workerId: z.string().optional(),  // 旧字段，保留兼容
+  botId: z.string().optional(),     // 执行这条线的 bot
+  botName: z.string().optional(),
   parentLineId: z.string().optional(),
   role: z.string(),
   spec: z.string().min(1),
@@ -152,37 +154,51 @@ class Store {
 
   // Ledger
 
+  async appendBotLedger(line) {
+    await this.appendNDJSON(join(this.ledgerDir, 'bots.ndjson'), {
+      timestamp: Date.now(),
+      line,
+    })
+  }
+
   async appendLedger(topicId, entry) {
     const validated = LedgerEntrySchema.parse(entry)
     const path = join(this.topicDir(topicId), 'ledger.ndjson')
     await this.appendNDJSON(path, validated)
   }
 
-  // Worker 管理
-  async getWorkers() {
-    const workersPath = join(this.ledgerDir, 'workers.json')
-    const data = await this.readJSON(workersPath)
-    return Array.isArray(data) ? data : []
-  }
-
-  async registerWorker(worker) {
-    const workers = await this.getWorkers()
-    // 去重
-    const existing = workers.findIndex(w => w.botId === worker.botId)
-    if (existing >= 0) {
-      workers[existing] = worker
-    } else {
-      workers.push(worker)
+  // Bot 管理（bot 是身份，角色只是挂在 bot 上的属性）
+  async getBots() {
+    const botsPath = join(this.ledgerDir, 'bots.json')
+    const data = await this.readJSON(botsPath)
+    if (Array.isArray(data)) return data
+    // 迁移旧的 workers.json（旧模型只有 botId + role）
+    const legacy = await this.readJSON(join(this.ledgerDir, 'workers.json'))
+    if (Array.isArray(legacy) && legacy.length) {
+      const migrated = legacy.map((w) => ({
+        botId: w.botId,
+        botName: w.botId,
+        kind: 'worker',
+        role: w.role || '',
+        purpose: w.description || '',
+      }))
+      await this.writeJSON(botsPath, migrated)
+      return migrated
     }
-    const workersPath = join(this.ledgerDir, 'workers.json')
-    await this.writeJSON(workersPath, workers)
+    return []
   }
 
-  async unregisterWorker(botId) {
-    const workers = await this.getWorkers()
-    const filtered = workers.filter(w => w.botId !== botId)
-    const workersPath = join(this.ledgerDir, 'workers.json')
-    await this.writeJSON(workersPath, filtered)
+  async registerBot(bot) {
+    const bots = await this.getBots()
+    const existing = bots.findIndex((b) => b.botId === bot.botId)
+    if (existing >= 0) bots[existing] = { ...bots[existing], ...bot }
+    else bots.push(bot)
+    await this.writeJSON(join(this.ledgerDir, 'bots.json'), bots)
+  }
+
+  async unregisterBot(botId) {
+    const bots = await this.getBots()
+    await this.writeJSON(join(this.ledgerDir, 'bots.json'), bots.filter((b) => b.botId !== botId))
   }
 }
 
@@ -270,6 +286,30 @@ async function createServer(ledgerDir = LEDGER_DIR) {
       if (err.code === 'ENOENT') return { topicIds: [] }
       throw err
     }
+  })
+
+  // GET /bots — bot 清单（bot 为身份，role/kind 是挂在它上面的属性）
+  fastify.get('/bots', async () => ({ bots: await store.getBots() }))
+
+  // POST /bot — 登记或更新一个 bot 的绑定（kind: master|worker, role）
+  fastify.post('/bot', async (request, reply) => {
+    const BotSchema = z.object({
+      botId: z.string().min(1),
+      botName: z.string().default(''),
+      kind: z.enum(['master', 'worker']).default('worker'),
+      role: z.string().default(''),
+      purpose: z.string().default(''),
+    })
+    const bot = BotSchema.parse(request.body)
+    await store.registerBot(bot)
+    await store.appendBotLedger(`bot:${bot.botId} 绑定 kind=${bot.kind} role=${bot.role || '-'}`)
+    return { ok: true, botId: bot.botId }
+  })
+
+  // DELETE /bot/:botId — 解绑（不影响 Orca 里真实的 bot）
+  fastify.delete('/bot/:botId', async (request) => {
+    await store.unregisterBot(request.params.botId)
+    return { ok: true }
   })
 
   // GET /topic/:topicId - 读话题

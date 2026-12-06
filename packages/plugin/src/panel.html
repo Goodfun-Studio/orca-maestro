@@ -58,14 +58,21 @@
   </section>
 
   <section>
-    <h2>Worker 清单</h2>
+    <h2>Bots（身份 = bot，角色挂在 bot 上）</h2>
     <div class="card">
-      <div class="row">
-        <input id="wId" placeholder="bot id，如 worker-fe" />
-        <input id="wRole" placeholder="角色，如 frontend-dev" />
-        <button id="wAdd">注册</button>
+      <div id="botList" class="muted">加载中…</div>
+      <div class="line" style="margin-top:10px">
+        <div class="muted" style="font-size:11px;margin-bottom:6px">提议新 bot（Orca 会让你确认后才创建）</div>
+        <input id="bName" placeholder="bot 名，如 reviewer-1" />
+        <input id="bPurpose" placeholder="它的职责，一句话（写进 SOUL.md 首行）" />
+        <select id="bAgent">
+          <option value="pi">pi</option>
+          <option value="claude">claude</option>
+          <option value="codex">codex</option>
+        </select>
+        <button id="bPropose">提议 bot</button>
+        <div id="bMsg"></div>
       </div>
-      <div id="wList" class="muted">加载中…</div>
     </div>
   </section>
 
@@ -85,7 +92,7 @@
     <div class="card">
       <select id="dTopic"></select>
       <input id="dLine" placeholder="线 ID，如 line-ui" />
-      <select id="dWorker"></select>
+      <select id="dBot"></select>
       <select id="dProject"></select>
       <select id="dAgent">
         <option value="pi">pi</option>
@@ -129,7 +136,7 @@ async function refreshLedger() {
     // 状态从关到开（或首次加载且已开）时，把依赖 ledger 的面板一起刷新
     if (s.running && lastRunning !== true) {
       lastRunning = true
-      refreshWorkers()
+      refreshBots()
       refreshProjects()
       refreshBoard()
     }
@@ -159,35 +166,87 @@ $('stopBtn').onclick = async () => {
   await refreshLedger()
 }
 
-// ---------------- Workers ----------------
-async function refreshWorkers() {
+// ---------------- Bots ----------------
+let rolesCache = []
+let botsCache = []
+
+async function refreshBots() {
   try {
-    const res = await req('workers.list')
-    const workers = res?.workers || []
-    $('wList').innerHTML = workers.length
-      ? workers.map((w) => `<div class="line"><code>${w.botId}</code> · ${w.role}
-          <button style="float:right;padding:1px 8px" onclick="rmWorker('${w.botId}')">删除</button></div>`).join('')
-      : '没有注册的 worker'
-    $('dWorker').innerHTML = workers.map((w) =>
-      `<option value="${w.botId}">${w.botId} (${w.role})</option>`).join('')
+    const res = await req('bots.list')
+    botsCache = res?.bots || []
+    rolesCache = res?.roles || []
+
+    if (!botsCache.length) {
+      $('botList').innerHTML = '还没有 bot。下面提议一个，Orca 会让你点“创建”。'
+    } else {
+      $('botList').innerHTML = botsCache.map((b) => {
+        const kindBadge = b.kind
+          ? `<span class="pill" style="background:${b.kind === 'master' ? '#a855f7' : '#64748b'}">${b.kind}</span>`
+          : '<span class="pill" style="background:#475569">未绑定</span>'
+        const missing = b.exists === false ? ' <span class="muted" style="font-size:11px">（Orca 里已不存在）</span>' : ''
+        const known = rolesCache.includes(b.role) || !b.role
+        const roleOpts = ['<option value="">— 选角色 —</option>']
+          .concat(known ? [] : [`<option value="${b.role}" selected>${b.role}（无 roles/${b.role}.md）</option>`])
+          .concat(rolesCache.map((r) => `<option value="${r}" ${r === b.role ? 'selected' : ''}>${r}</option>`))
+          .join('')
+        return `<div class="line">
+          <div><strong>${b.botName || b.botId}</strong> ${kindBadge}${missing}</div>
+          <div class="muted" style="font-size:11px">${b.purpose || ''}</div>
+          <div class="row" style="margin-top:6px">
+            <select onchange="bindKind('${b.botId}','${(b.botName || b.botId).replace(/'/g, "\\'")}',this.value)">
+              <option value="worker" ${b.kind === 'worker' ? 'selected' : ''}>worker</option>
+              <option value="master" ${b.kind === 'master' ? 'selected' : ''}>master</option>
+            </select>
+            <select onchange="bindRole('${b.botId}','${(b.botName || b.botId).replace(/'/g, "\\'")}',this.value)">${roleOpts}</select>
+            <button style="padding:1px 8px" onclick="unbindBot('${b.botId}')">解绑</button>
+          </div>
+        </div>`
+      }).join('')
+    }
+
+    // 派活下拉只列 master 以外的 worker bot
+    const workers = botsCache.filter((b) => b.kind === 'worker' && b.exists !== false)
+    $('dBot').innerHTML = workers.length
+      ? workers.map((b) => `<option value="${b.botId}|${b.botName || b.botId}|${b.role || ''}">${b.botName || b.botId}${b.role ? ' · ' + b.role : ''}</option>`).join('')
+      : '<option value="">没有已绑定的 worker bot</option>'
   } catch (e) {
-    $('wList').textContent = '读取失败：' + e.message
+    $('botList').textContent = '读取失败：' + e.message
   }
 }
 
-window.rmWorker = async (botId) => {
-  await req('workers.remove', { botId })
-  refreshWorkers()
+async function bindBot(bot) {
+  await req('bots.bind', bot)
+  await refreshBots()
 }
 
-$('wAdd').onclick = async () => {
-  const botId = $('wId').value.trim(), role = $('wRole').value.trim()
-  if (!botId || !role) return
+window.bindKind = async (botId, botName, kind) => {
+  const cur = botsCache.find((b) => b.botId === botId) || {}
+  await bindBot({ botId, botName, kind, role: cur.role || '', purpose: cur.purpose || '' })
+}
+window.bindRole = async (botId, botName, role) => {
+  const cur = botsCache.find((b) => b.botId === botId) || {}
+  await bindBot({ botId, botName, kind: cur.kind || 'worker', role, purpose: cur.purpose || '' })
+}
+window.unbindBot = async (botId) => {
+  await req('bots.unbind', { botId })
+  refreshBots()
+}
+
+$('bPropose').onclick = async () => {
+  const name = $('bName').value.trim()
+  const purpose = $('bPurpose').value.trim()
+  if (!name || !purpose) return msg($('bMsg'), '名字和职责都要填')
+  $('bPropose').disabled = true
+  msg($('bMsg'), '提交中…', 'muted')
   try {
-    await req('workers.add', { botId, role })
-    $('wId').value = ''; $('wRole').value = ''
-    refreshWorkers()
-  } catch (e) { alert('注册失败：' + e.message) }
+    await req('bots.propose', { name, purpose, agent: $('bAgent').value })
+    msg($('bMsg'), '已提交，去 Orca 里点“创建 bot”', 'ok')
+    $('bName').value = ''; $('bPurpose').value = ''
+  } catch (e) {
+    msg($('bMsg'), '提议失败：' + e.message)
+  }
+  $('bPropose').disabled = false
+  refreshBots()
 }
 
 // ---------------- Topic ----------------
@@ -208,28 +267,27 @@ $('tCreate').onclick = async () => {
 $('dGo').onclick = async () => {
   const topicId = $('dTopic').value
   const lineId = $('dLine').value.trim()
-  const workerId = $('dWorker').value
+  const botSel = $('dBot').value
+  const [botId, botName, botRole] = botSel.split('|')
   const projectId = $('dProject').value
   const spec = $('dSpec').value.trim()
   const acceptance = $('dAcc').value.split('\n').map((s) => s.trim()).filter(Boolean)
 
   if (!topicId) return msg($('dMsg'), '没有话题')
   if (!lineId) return msg($('dMsg'), '线 ID 不能为空')
-  if (!workerId) return msg($('dMsg'), '还没有注册 worker，先在上面注册一个')
+  if (!botId) return msg($('dMsg'), '还没有已绑定的 worker bot，先在上面绑定')
   if (!projectId) return msg($('dMsg'), '还没有 git 项目，先在 Orca 里添加一个仓库')
   if (!spec) return msg($('dMsg'), '任务说明不能为空')
   if (!acceptance.length) return msg($('dMsg'), '验收标准不能为空')
-
-  const role = ($('dWorker').selectedOptions[0]?.textContent.match(/\((.*)\)/) || [])[1] || 'worker'
 
   $('dGo').disabled = true
   msg($('dMsg'), '派活中…', 'muted')
   try {
     const r = await req('line.dispatch', {
-      projectId, topicId, lineId, workerId, role, spec, acceptance,
+      projectId, topicId, lineId, botId, botName, role: botRole, spec, acceptance,
       agent: $('dAgent').value,
     })
-    msg($('dMsg'), `已派活 → ${r.path || r.workspaceId}`, 'ok')
+    msg($('dMsg'), `已派活给 ${botName} → ${r.path || r.workspaceId}`, 'ok')
     refreshBoard()
   } catch (e) {
     msg($('dMsg'), '派活失败：' + e.message)
@@ -299,7 +357,7 @@ async function refreshProjects() {
 refreshLedger()
 setInterval(refreshLedger, 5000)
 // 清单与看板也定时自愈：面板页可能比数据活得久
-setInterval(() => { refreshWorkers(); refreshBoard() }, 8000)
+setInterval(() => { refreshBots(); refreshBoard() }, 8000)
 </script>
 </body>
 </html>
