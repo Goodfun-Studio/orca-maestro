@@ -63,11 +63,12 @@
       </div>
     </div>
     <div id="ledgerMsg"></div>
+    <div id="queueBox" class="tiny muted" style="margin-top:6px"></div>
   </section>
 
   <!-- 组织 -->
   <section>
-    <h2>组织（一个项目 = 一个组织，只能有一个 master）</h2>
+    <h2>组织（群组 = 组织 · 每个组织一个 master + 一个默认仓库）</h2>
     <div id="orgList" class="muted">加载中…</div>
     <div class="card" style="margin-top:8px">
       <div class="tiny muted" style="margin-bottom:6px">
@@ -106,7 +107,8 @@
   <section>
     <h2>新建话题</h2>
     <div class="card">
-      <select id="tOrg"></select>
+      <select id="tOrg" onchange="tOrgHint()"></select>
+      <div id="tOrgHint" class="tiny muted" style="margin:-2px 0 6px"></div>
       <input id="tGoal" placeholder="目标（一句话）" />
       <input id="tBounds" placeholder="边界（不要动什么，可空）" />
       <textarea id="tAcc" placeholder="验收标准，每行一条（必须可验证）"></textarea>
@@ -115,23 +117,9 @@
     </div>
   </section>
 
-  <!-- Master -->
-  <section>
-    <h2>Master</h2>
-    <div class="card">
-      <div class="tiny muted" style="margin-bottom:6px">
-        master 只能「申报」派活；建 worktree 的是插件。话题所属组织的 master 会被拉起。
-      </div>
-      <select id="mTopic"></select>
-      <button id="mLaunch" class="primary">启动 master</button>
-      <div id="mMsg"></div>
-      <div id="queueBox" class="tiny muted" style="margin-top:8px"></div>
-    </div>
-  </section>
-
   <!-- 派活（手工，用于补派单条） -->
   <section>
-    <h2>手工派活（一般由 master 做）</h2>
+    <h2>补派单条线（正常由 master 申报，这里是手工兜底）</h2>
     <div class="card">
       <select id="dTopic"></select>
       <input id="dLine" placeholder="线 ID，如 line-ui" />
@@ -284,12 +272,24 @@ function renderOrgs() {
   }).join('')
 }
 
+window.tOrgHint = () => {
+  const org = state.orgs.find((o) => o.orgId === $('tOrg').value) || {}
+  const miss = []
+  if (!org.masterBotId) miss.push('没有 master')
+  if (!org.projectId) miss.push('没有默认仓库')
+  $('tOrgHint').textContent = miss.length
+    ? `⚠ 该组织${miss.join('、')}，开出来的话题拉不起 master（先去上面补上）`
+    : org.master ? `master：${org.master.botName}` : ''
+  $('tOrgHint').className = miss.length ? 'tiny err' : 'tiny muted'
+}
+
 function renderOrgSelects() {
   const opts = state.orgs
     .filter((o) => o.kind !== 'ghost')
     .map((o) => `<option value="${o.orgId}">${esc(o.name)}${o.masterBotId ? '' : '（无 master）'}</option>`)
     .join('')
   $('tOrg').innerHTML = opts || '<option value="">没有组织</option>'
+  if (window.tOrgHint) tOrgHint()
 }
 
 window.bindMaster = async (orgId) => {
@@ -370,19 +370,6 @@ $('tCreate').onclick = async () => {
   } catch (e) { msg($('tMsg'), '创建失败：' + e.message) }
 }
 
-// ---------------- Master ----------------
-$('mLaunch').onclick = async () => {
-  const topicId = $('mTopic').value
-  if (!topicId) return msg($('mMsg'), '没有话题')
-  $('mLaunch').disabled = true
-  msg($('mMsg'), '启动中…', 'muted')
-  try {
-    const r = await req('master.launch', { topicId })
-    msg($('mMsg'), `master（${r.master}）已启动 → ${r.path || r.workspaceId}`, 'ok')
-  } catch (e) { msg($('mMsg'), '启动失败：' + e.message) }
-  $('mLaunch').disabled = false
-}
-
 async function refreshQueue() {
   try {
     const res = await req('queue.list')
@@ -391,6 +378,16 @@ async function refreshQueue() {
       ? `<strong>待执行 ${pending.length}</strong>：` + pending.map((p) => `<code>${esc(p.request.lineId)}</code>`).join(' ')
       : '队列空'
   } catch { $('queueBox').textContent = '' }
+}
+
+window.launchMaster = async (topicId) => {
+  try {
+    const r = await req('master.launch', { topicId })
+    alert(`master（${r.master}）已启动：${r.path || r.workspaceId}`)
+    refreshBoard()
+  } catch (e) {
+    alert('启动失败：' + e.message)
+  }
 }
 
 // ---------------- 手工派活 ----------------
@@ -435,7 +432,6 @@ async function refreshBoard() {
     const topicOpts = state.topics.map((t) =>
       `<option value="${t.topic.id}">${esc(t.topic.goal)}</option>`).join('')
     $('dTopic').innerHTML = topicOpts
-    $('mTopic').innerHTML = topicOpts
 
     // 手工派活的 bot 下拉：所有组织的 worker
     const workers = state.orgs.flatMap((o) =>
@@ -452,12 +448,29 @@ async function refreshBoard() {
 
     if (!state.topics.length) { $('board').textContent = '无话题'; return }
 
-    $('board').innerHTML = state.topics.map(({ topic, lines }) => `
+    $('board').innerHTML = state.topics.map(({ topic, lines }) => {
+      const org = state.orgs.find((o) => o.orgId === topic.orgId) || {}
+      const masterName = org.master?.botName || ''
+      const canLaunch = !!org.masterBotId && !!org.projectId
+      const whyNot = !org.orgId
+        ? '这条话题没有归属组织'
+        : !org.masterBotId
+          ? '该组织没有 master'
+          : !org.projectId
+            ? '该组织没有默认仓库'
+            : ''
+      return `
       <div class="card" style="margin-bottom:10px">
         <div style="font-weight:600">${esc(topic.goal)}
           <span class="pill" style="background:${topic.status === 'done' ? '#22c55e' : '#f59e0b'}">${topic.status}</span>
         </div>
-        <div class="tiny muted">${esc(topic.id)}${topic.orgId ? ' · 组织 ' + esc(state.orgs.find((o) => o.orgId === topic.orgId)?.name || topic.orgId) : ''}</div>
+        <div class="tiny muted">${esc(topic.id)}${org.orgId ? ' · 组织 ' + esc(org.name) + (masterName ? ' · master ' + esc(masterName) : '') : ''}</div>
+        <div class="row" style="margin-top:6px">
+          <button style="padding:3px 10px" ${canLaunch ? '' : 'disabled'} onclick="launchMaster('${topic.id}')">
+            启动 master${masterName ? '（' + esc(masterName) + '）' : ''}
+          </button>
+          <span class="tiny muted" style="flex:2">${esc(whyNot)}</span>
+        </div>
         <ul class="tiny">${topic.acceptance.map((a) => `<li>${esc(a)}</li>`).join('')}</ul>
         ${(lines || []).map((l) => `
           <div class="line">
@@ -473,7 +486,8 @@ async function refreshBoard() {
               <button class="danger" style="padding:2px 8px" onclick="verdict('${topic.id}','${l.id}','reject')">打回</button>
             </div>
           </div>`).join('')}
-      </div>`).join('')
+      </div>`
+    }).join('')
   } catch (e) {
     $('board').textContent = '读取话题失败：' + e.message
   }
