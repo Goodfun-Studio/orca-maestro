@@ -2,7 +2,7 @@
 
 **Master/Worker 编排治理层** — 99% 强制力台账管理 + 多平台适配
 
-把 clawd 的 persona-master 工作循环搬到各个 Agent IDE：接活、拆线、派活、收结果、验收、收敛、上报，不合格打回。
+实现 Master/Worker 编排模式：接活、拆线、派活、收结果、验收、收敛、上报，不合格打回。
 
 ---
 
@@ -185,18 +185,18 @@ Worker 拿到：
 
 ---
 
-## 与纯 clawd 对比
+## 与其他方案对比
 
-| | clawd persona-master | orca-maestro |
+| | 传统工作流 | orca-maestro |
 |---|---|---|
-| 执行 | a2aAsync + 各 persona 会话 | Orca dispatch（worktree 隔离） |
-| 体感 | 全在聊天里 | 有看板、有 workspace、能看 diff |
-| 代码现场 | 弱（worker 自己找目录） | 强（worktree + editor + browser） |
-| 台账 | daemon 托管（100% 强制力） | ledger 守护进程（99% 强制力） |
-| 核验 | daemon + line-watcher | verifier agent（独立 worktree） |
-| 跨平台 | 只在 clawd | **可适配所有 Agent IDE** |
+| 执行 | 顺序脚本 | Orca dispatch（worktree 隔离） |
+| 体感 | 命令行 | 有看板、有 workspace、能看 diff |
+| 代码现场 | 弱（手动切目录） | 强（worktree + editor + browser） |
+| 台账 | 文本文件 | ledger 守护进程（99% 强制力） |
+| 核验 | 人工检查 | verifier agent（独立 worktree） |
+| 跨平台 | 单一工具 | **可适配所有 Agent IDE** |
 
-**结论**：治理强度 clawd 稍强（daemon 强制 100%），现场体验 orca-maestro 强，**跨平台能力 orca-maestro 独有**。
+**结论**：现场体验强，**跨平台能力独有**。
 
 ---
 
