@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer, Store } from '../src/server.js'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, rm, readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -289,4 +289,79 @@ test('worker 只能操作自己的 line', async (t) => {
   
   assert.equal(reportRes.ok, false)
   assert.equal(reportRes.status, 403) // ✅ 被拒
+})
+
+test('master 只能申报，插件 worker 领走执行', async (t) => {
+  const tempDir = await mkdtemp(join(tmpdir(), 'ledger-test-'))
+  t.after(async () => { await rm(tempDir, { recursive: true, force: true }) })
+
+  const fastify = await createServer(tempDir)
+  await fastify.listen({ port: 0, host: '127.0.0.1' })
+  t.after(async () => { await fastify.close() })
+
+  const base = `http://127.0.0.1:${fastify.server.address().port}`
+  const globalToken = (await readFile(join(tempDir, 'token'), 'utf-8')).trim()
+  const G = { Authorization: `Bearer ${globalToken}`, 'Content-Type': 'application/json' }
+
+  const topicId = 'topic-q'
+  await fetch(`${base}/topic`, {
+    method: 'POST', headers: G,
+    body: JSON.stringify({
+      id: topicId, goal: 'g', boundaries: '', acceptance: ['a'], status: 'running', createdAt: Date.now(),
+    }),
+  })
+
+  // 1. 取 master token
+  const mtRes = await fetch(`${base}/topic/${topicId}/master-token`, { method: 'POST', headers: G })
+  const { masterToken } = await mtRes.json()
+  assert.ok(masterToken)
+  const M = { Authorization: `Bearer ${masterToken}`, 'Content-Type': 'application/json' }
+
+  // 2. master 申报
+  const reqBody = {
+    lineId: 'line-1', botId: 'bot-a', botName: 'reviewer-1', role: 'code-reviewer',
+    spec: '看看 PR', acceptance: ['给出结论'], agent: 'pi', projectId: 'proj-1',
+  }
+  const dRes = await fetch(`${base}/topic/${topicId}/dispatch`, {
+    method: 'POST', headers: M, body: JSON.stringify(reqBody),
+  })
+  assert.equal(dRes.status, 200)
+  const d = await dRes.json()
+  assert.equal(d.status, 'pending')
+
+  // 3. 重复申报同一条线 → 409
+  const dup = await fetch(`${base}/topic/${topicId}/dispatch`, {
+    method: 'POST', headers: M, body: JSON.stringify(reqBody),
+  })
+  assert.equal(dup.status, 409)
+
+  // 4. 空验收标准 → 400（master 也不能绕过）
+  const bad = await fetch(`${base}/topic/${topicId}/dispatch`, {
+    method: 'POST', headers: M,
+    body: JSON.stringify({ ...reqBody, lineId: 'line-2', acceptance: [] }),
+  })
+  assert.equal(bad.status, 400)
+
+  // 5. 插件 worker 拉到待办
+  const pRes = await fetch(`${base}/dispatch/pending`, { headers: G })
+  const { pending } = await pRes.json()
+  assert.equal(pending.length, 1)
+  assert.equal(pending[0].request.lineId, 'line-1')
+
+  // 6. 领任务 → 完成
+  await fetch(`${base}/dispatch/${topicId}/${d.requestId}/claim`, { method: 'POST', headers: G, body: '{}' })
+  const done = await fetch(`${base}/dispatch/${topicId}/${d.requestId}/done`, {
+    method: 'POST', headers: G,
+    body: JSON.stringify({ workspaceId: 'ws-1', path: '/tmp/x' }),
+  })
+  assert.equal((await done.json()).status, 'done')
+
+  const after = await (await fetch(`${base}/dispatch/pending`, { headers: G })).json()
+  assert.equal(after.pending.length, 0)
+
+  // 7. master token 只能申报，不能判决
+  const forbidden = await fetch(`${base}/topic/${topicId}/line/line-1/reject`, {
+    method: 'POST', headers: M, body: JSON.stringify({ reason: 'x' }),
+  })
+  assert.equal(forbidden.status, 401)
 })

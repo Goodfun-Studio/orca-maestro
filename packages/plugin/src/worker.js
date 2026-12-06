@@ -1,6 +1,7 @@
 import { readFile, writeFile, mkdir, copyFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
+import { fileURLToPath } from 'node:url'
 import { spawn } from 'node:child_process'
 
 const LEDGER_DIR = join(homedir(), '.orca-ledger')
@@ -81,7 +82,7 @@ async function listOrcaBots() {
 async function listRoles() {
   const { readdir } = await import('node:fs/promises')
   try {
-    const dir = new URL('../roles/', import.meta.url).pathname
+    const dir = fileURLToPath(new URL('../roles/', import.meta.url))
     const files = await readdir(dir)
     return files.filter((f) => f.endsWith('.md')).map((f) => f.replace(/\.md$/, ''))
   } catch {
@@ -107,7 +108,7 @@ async function startLedgerProcess() {
   const status = await ledgerStatus()
   if (status.running) return { ...status, alreadyRunning: true }
 
-  const serverPath = new URL('../../ledger/src/server.js', import.meta.url).pathname
+  const serverPath = fileURLToPath(new URL('../../ledger/src/server.js', import.meta.url))
   const child = spawn(process.execPath, [serverPath], {
     detached: true,
     stdio: 'ignore',
@@ -149,7 +150,7 @@ async function dispatchLine(orca, { projectId, topicId, lineId, botId, botName, 
   let soul = ''
   if (role) {
     try {
-      soul = await readFile(new URL(`../roles/${role}.md`, import.meta.url).pathname, 'utf-8')
+      soul = await readFile(fileURLToPath(new URL(`../roles/${role}.md`, import.meta.url)), 'utf-8')
     } catch {
       soul = ''
     }
@@ -186,7 +187,7 @@ async function dispatchLine(orca, { projectId, topicId, lineId, botId, botName, 
     await mkdir(markerDir, { recursive: true })
     // MCP server 随 worktree 落地：manifest 里用相对路径 .orca-maestro/mcp-server.js
     // （Orca 对 mcpServers 参数不做变量展开，所以不能引用插件目录）
-    const src = new URL('./mcp-server.js', import.meta.url).pathname
+    const src = fileURLToPath(new URL('./mcp-server.js', import.meta.url))
     await copyFile(src, join(markerDir, 'mcp-server.js'))
     await writeFile(
       join(markerDir, 'line.json'),
@@ -210,11 +211,79 @@ async function dispatchLine(orca, { projectId, topicId, lineId, botId, botName, 
 }
 
 // ============================================================
+// 派活队列轮询：master 只能申报，插件 worker 才是动手的人
+// （agent 拿不到 workspace.create，所以必须由这里代劳）
+// ============================================================
+
+const POLL_MS = 3000
+let pollTimer = null
+let polling = false
+
+async function pollDispatchQueue(orca) {
+  if (polling) return
+  polling = true
+  try {
+    const l = await ledger()
+    const { pending } = await l.call('/dispatch/pending')
+    for (const { topicId, request } of pending) {
+      const base = `/dispatch/${topicId}/${request.id}`
+      // 先领，避免并发重复执行
+      try {
+        await l.call(`${base}/claim`, { method: 'POST', body: '{}' })
+      } catch {
+        continue
+      }
+
+      try {
+        const res = await dispatchLine(orca, {
+          projectId: request.projectId,
+          topicId,
+          lineId: request.lineId,
+          botId: request.botId,
+          botName: request.botName,
+          role: request.role,
+          spec: request.spec,
+          acceptance: request.acceptance,
+          agent: request.agent,
+        })
+        await l.call(`${base}/done`, {
+          method: 'POST',
+          body: JSON.stringify({ workspaceId: res.workspaceId, path: res.path }),
+        })
+        orca.log(`dispatched ${request.lineId} (master 申报) → ${res.path}`)
+        await orca.host.call('notifications.show', {
+          title: 'Maestro',
+          body: `master 申报的 ${request.lineId} 已派活 → ${request.botName || request.botId}`,
+        })
+      } catch (err) {
+        await l.call(`${base}/fail`, {
+          method: 'POST',
+          body: JSON.stringify({ error: err.message }),
+        }).catch(() => {})
+        orca.log(`dispatch failed ${request.lineId}: ${err.message}`)
+      }
+    }
+  } catch (err) {
+    // ledger 没起来时静默，别刷日志
+  } finally {
+    polling = false
+  }
+}
+
+// ============================================================
 // activate
 // ============================================================
 
+export function deactivate() {
+  if (pollTimer) clearInterval(pollTimer)
+}
+
 export default async function activate(orca) {
   orca.log('maestro worker activated')
+
+  // 插件 worker 常驻（有 statusBar item），用它当派活队列的执行者
+  pollTimer = setInterval(() => pollDispatchQueue(orca).catch(() => {}), POLL_MS)
+  pollDispatchQueue(orca).catch(() => {})
 
   // ---------- 面板请求入口 ----------
 
@@ -325,6 +394,62 @@ export default async function activate(orca) {
       }),
     })
     return { topicId }
+  })
+
+  // 启动 master：给它建一个 worktree，prompt 里带三要素 + 申报纪律
+  orca.panels.handle('master.launch', async ({ projectId, topicId, agent }) => {
+    const l = await ledger()
+    const { topic } = await l.call(`/topic/${topicId}`)
+    const { masterToken } = await l.call(`/topic/${topicId}/master-token`, {
+      method: 'POST',
+      body: '{}',
+    })
+
+    let soul = ''
+    try {
+      soul = await readFile(fileURLToPath(new URL('../roles/master.md', import.meta.url)), 'utf-8')
+    } catch {}
+
+    const prompt = [
+      soul,
+      `## 话题\n\n- topicId: \`${topicId}\`\n- 目标：${topic.goal}`,
+      topic.boundaries ? `- 边界：${topic.boundaries}` : '',
+      `- 验收标准：\n${topic.acceptance.map((a, i) => `  ${i + 1}. ${a}`).join('\n')}`,
+      '',
+      '## 你要做的事',
+      '拆线，然后用 MCP 工具 `maestro_dispatch` 逐条申报。申报只是排队，插件会替你建 worktree 并拉起 worker。',
+      '申报前先用 `maestro_bots` 查有哪些 worker bot 可派。',
+    ].filter(Boolean).join('\n')
+
+    const ws = await orca.host.call('workspace.create', {
+      projectId,
+      name: `${topicId}/master`,
+      agent,
+      prompt,
+    })
+
+    const list = await orca.host.call('workspace.list', {})
+    const row = list.workspaces.find((w) => w.id === ws.workspaceId)
+    if (row?.path) {
+      const dir = join(row.path, '.orca-maestro')
+      await mkdir(dir, { recursive: true })
+      await copyFile(fileURLToPath(new URL('./mcp-server.js', import.meta.url)), join(dir, 'mcp-server.js'))
+      await writeFile(
+        join(dir, 'master.json'),
+        JSON.stringify({ topicId, masterToken, agent, projectId }, null, 2),
+        { mode: 0o600 }
+      )
+      await writeFile(join(dir, '.gitignore'), '*\n').catch(() => {})
+    }
+
+    return { ok: true, workspaceId: ws.workspaceId, path: row?.path }
+  })
+
+  // 队列状态（面板展示用）
+  orca.panels.handle('queue.list', async () => {
+    const l = await ledger()
+    const { pending } = await l.call('/dispatch/pending')
+    return { pending }
   })
 
   // 派活

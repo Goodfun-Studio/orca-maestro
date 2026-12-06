@@ -154,6 +154,54 @@ class Store {
 
   // Ledger
 
+  // Master token（每个话题一个，只允许该话题内的派活申报）
+  async getMasterToken(topicId) {
+    try {
+      return (await readFile(join(this.topicDir(topicId), 'master.token'), 'utf-8')).trim()
+    } catch (err) {
+      if (err.code === 'ENOENT') return null
+      throw err
+    }
+  }
+
+  async ensureMasterToken(topicId) {
+    const existing = await this.getMasterToken(topicId)
+    if (existing) return existing
+    const token = randomBytes(24).toString('base64url')
+    await mkdir(this.topicDir(topicId), { recursive: true })
+    await writeFile(join(this.topicDir(topicId), 'master.token'), token, { mode: 0o600 })
+    return token
+  }
+
+  // 派活队列：master 只能申报，由插件 worker 领走并执行
+  async listDispatchRequests(topicId) {
+    const data = await this.readJSON(join(this.topicDir(topicId), 'dispatch-queue.json'))
+    return Array.isArray(data) ? data : []
+  }
+
+  async saveDispatchRequests(topicId, list) {
+    await this.writeJSON(join(this.topicDir(topicId), 'dispatch-queue.json'), list)
+  }
+
+  async listAllPendingDispatches() {
+    const { readdir } = await import('node:fs/promises')
+    let entries = []
+    try {
+      entries = await readdir(this.ledgerDir, { withFileTypes: true })
+    } catch {
+      return []
+    }
+    const out = []
+    for (const e of entries) {
+      if (!e.isDirectory() || !e.name.startsWith('topic')) continue
+      const list = await this.listDispatchRequests(e.name)
+      for (const r of list) {
+        if (r.status === 'pending') out.push({ topicId: e.name, request: r })
+      }
+    }
+    return out.sort((a, b) => a.request.createdAt - b.request.createdAt)
+  }
+
   async appendBotLedger(line) {
     await this.appendNDJSON(join(this.ledgerDir, 'bots.ndjson'), {
       timestamp: Date.now(),
@@ -208,6 +256,16 @@ async function createServer(ledgerDir = LEDGER_DIR) {
   const store = new Store(ledgerDir)
   const fastify = Fastify({ logger: false })
 
+  // 容忍「声明 application/json 但 body 为空」的 POST（如只取 token 的调用）
+  fastify.addContentTypeParser('application/json', { parseAs: 'string' }, (req, body, done) => {
+    if (!body || !String(body).trim()) return done(null, {})
+    try {
+      done(null, JSON.parse(body))
+    } catch (err) {
+      done(Object.assign(err, { statusCode: 400 }))
+    }
+  })
+
   // zod 错误处理
   fastify.setErrorHandler((error, request, reply) => {
     if (error.name === 'ZodError') {
@@ -237,30 +295,40 @@ async function createServer(ledgerDir = LEDGER_DIR) {
   fastify.addHook('preHandler', async (request, reply) => {
     const auth = request.headers.authorization
     const { topicId, lineId } = request.params
-    const { method, url } = request
+    const path = request.url.split('?')[0]
 
-    // Worker 专属端点：必须用 line token
-    const isWorkerEndpoint = lineId && (
-      url.includes('/report') ||
-      url.includes('/ask')
-    )
-
+    // ① worker 专属端点：line token 只能动自己的线
+    const isWorkerEndpoint = lineId && /\/(report|ask|delegate)$/.test(path)
     if (isWorkerEndpoint) {
       const lineToken = await store.getLineToken(topicId, lineId)
-      if (!lineToken) {
-        reply.code(404).send({ error: 'Line not found' })
-        return
+      if (!lineToken) return reply.code(404).send({ error: 'Line not found' })
+      if (auth !== `Bearer ${lineToken}`) {
+        return reply.code(403).send({ error: 'Forbidden: invalid line token' })
       }
-      if (!auth || auth !== `Bearer ${lineToken}`) {
-        reply.code(403).send({ error: 'Forbidden: invalid line token' })
-        return
-      }
-    } else {
-      // Master 端点或 topic-level：必须用 global token
-      if (!auth || auth !== `Bearer ${token}`) {
-        reply.code(401).send({ error: 'Unauthorized' })
-        return
-      }
+      return
+    }
+
+    // ② master 申报派活：master token 或 global token 都行
+    if (topicId && /^\/topic\/[^/]+\/dispatch$/.test(path)) {
+      const masterToken = await store.getMasterToken(topicId)
+      if (auth && (auth === `Bearer ${token}` || (masterToken && auth === `Bearer ${masterToken}`))) return
+      return reply.code(403).send({ error: 'Forbidden: master token required' })
+    }
+
+    // ②b master 的只读权限：看本话题、看可派的 bot 清单
+    const isMasterRead =
+      (request.method === 'GET' && topicId && /^\/topic\/[^/]+$/.test(path)) ||
+      (request.method === 'GET' && path === '/bots' && request.query?.topic)
+    if (isMasterRead) {
+      const scopeTopic = topicId || request.query.topic
+      const masterToken = await store.getMasterToken(scopeTopic)
+      if (auth && masterToken && auth === `Bearer ${masterToken}`) return
+      // 落到 global 校验
+    }
+
+    // ③ 其余（含插件 worker 轮询队列、判决、领任务）：global token
+    if (auth !== `Bearer ${token}`) {
+      return reply.code(401).send({ error: 'Unauthorized' })
     }
   })
 
@@ -287,6 +355,101 @@ async function createServer(ledgerDir = LEDGER_DIR) {
       throw err
     }
   })
+
+  // POST /topic/:topicId/master-token — 插件 worker 取/建该话题的 master token
+  fastify.post('/topic/:topicId/master-token', async (request, reply) => {
+    const { topicId } = request.params
+    const topic = await store.getTopic(topicId)
+    if (!topic) return reply.code(404).send({ error: 'Topic not found' })
+    const token = await store.ensureMasterToken(topicId)
+    return { ok: true, masterToken: token }
+  })
+
+  // POST /topic/:topicId/dispatch — master 申报一条派活（不建 worktree）
+  fastify.post('/topic/:topicId/dispatch', async (request, reply) => {
+    const { topicId } = request.params
+    const DispatchReqSchema = z.object({
+      lineId: z.string().min(1),
+      botId: z.string().min(1),
+      botName: z.string().default(''),
+      role: z.string().min(1),
+      spec: z.string().min(1),
+      acceptance: z.array(z.string().min(1)).min(1),
+      agent: z.string().default('pi'),
+      projectId: z.string().min(1),
+    })
+    const body = DispatchReqSchema.parse(request.body)
+
+    const topic = await store.getTopic(topicId)
+    if (!topic) return reply.code(404).send({ error: 'Topic not found' })
+    if (topic.status !== 'running') {
+      return reply.code(409).send({ error: 'Topic is not running' })
+    }
+
+    const list = await store.listDispatchRequests(topicId)
+    // 同一条线只能有一条在飞的申报
+    const dup = list.find(
+      (r) => r.lineId === body.lineId && ['pending', 'claimed', 'done'].includes(r.status)
+    )
+    if (dup) {
+      return reply.code(409).send({ error: `line ${body.lineId} already dispatched (${dup.status})` })
+    }
+
+    const req = {
+      id: `req-${Date.now().toString(36)}-${randomBytes(3).toString('hex')}`,
+      ...body,
+      status: 'pending',
+      createdAt: Date.now(),
+    }
+    list.push(req)
+    await store.saveDispatchRequests(topicId, list)
+
+    await store.appendLedger(topicId, {
+      timestamp: Date.now(),
+      action: `dispatch-request:${body.lineId}`,
+      target: body.lineId,
+      reason: `master 申报派活 → ${body.botName || body.botId}（${body.role}）`,
+    })
+
+    return { ok: true, requestId: req.id, status: 'pending' }
+  })
+
+  // GET /dispatch/pending — 插件 worker 拉待执行队列
+  fastify.get('/dispatch/pending', async () => ({
+    pending: await store.listAllPendingDispatches(),
+  }))
+
+  // 队列状态流转（插件 worker 用 global token）
+  for (const [action, status] of [['claim', 'claimed'], ['done', 'done'], ['fail', 'failed']]) {
+    fastify.post(`/dispatch/:topicId/:requestId/${action}`, async (request, reply) => {
+      const { topicId, requestId } = request.params
+      const list = await store.listDispatchRequests(topicId)
+      const item = list.find((r) => r.id === requestId)
+      if (!item) return reply.code(404).send({ error: 'Request not found' })
+
+      item.status = status
+      item[`${action}At`] = Date.now()
+      if (action === 'claim') item.claimedBy = 'plugin-worker'
+      if (action === 'fail') {
+        item.error = String(request.body?.error ?? 'unknown')
+      }
+      if (action === 'done') {
+        item.workspaceId = request.body?.workspaceId ?? null
+        item.path = request.body?.path ?? null
+      }
+      await store.saveDispatchRequests(topicId, list)
+
+      if (action === 'fail') {
+        await store.appendLedger(topicId, {
+          timestamp: Date.now(),
+          action: `dispatch-failed:${item.lineId}`,
+          target: item.lineId,
+          reason: item.error.slice(0, 300),
+        })
+      }
+      return { ok: true, status }
+    })
+  }
 
   // GET /bots — bot 清单（bot 为身份，role/kind 是挂在它上面的属性）
   fastify.get('/bots', async () => ({ bots: await store.getBots() }))

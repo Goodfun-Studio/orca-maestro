@@ -88,6 +88,25 @@
   </section>
 
   <section>
+    <h2>Master</h2>
+    <div class="card">
+      <div class="muted" style="font-size:12px;margin-bottom:6px">
+        master 只能「申报」派活，真正建 worktree 的是插件。
+      </div>
+      <select id="mTopic"></select>
+      <select id="mProject"></select>
+      <select id="mAgent">
+        <option value="pi">pi</option>
+        <option value="claude">claude</option>
+        <option value="codex">codex</option>
+      </select>
+      <button id="mLaunch" class="primary">启动 master</button>
+      <div id="mMsg"></div>
+      <div id="queueBox" class="muted" style="font-size:12px;margin-top:8px"></div>
+    </div>
+  </section>
+
+  <section>
     <h2>派活</h2>
     <div class="card">
       <select id="dTopic"></select>
@@ -137,6 +156,7 @@ async function refreshLedger() {
     if (s.running && lastRunning !== true) {
       lastRunning = true
       refreshBots()
+      refreshQueue()
       refreshProjects()
       refreshBoard()
     }
@@ -263,6 +283,35 @@ $('tCreate').onclick = async () => {
   } catch (e) { msg($('tMsg'), '创建失败：' + e.message) }
 }
 
+// ---------------- Master ----------------
+async function refreshQueue() {
+  try {
+    const res = await req('queue.list')
+    const pending = res?.pending || []
+    $('queueBox').innerHTML = pending.length
+      ? `<strong>待执行 ${pending.length}</strong>：` + pending.map((p) => `<code>${p.request.lineId}</code>`).join(' ')
+      : '队列空'
+  } catch {
+    $('queueBox').textContent = ''
+  }
+}
+
+$('mLaunch').onclick = async () => {
+  const topicId = $('mTopic').value
+  const projectId = $('mProject').value
+  if (!topicId) return msg($('mMsg'), '没有话题，先创建一个')
+  if (!projectId) return msg($('mMsg'), '没有 git 项目')
+  $('mLaunch').disabled = true
+  msg($('mMsg'), '启动中…', 'muted')
+  try {
+    const r = await req('master.launch', { topicId, projectId, agent: $('mAgent').value })
+    msg($('mMsg'), `master 已启动 → ${r.path || r.workspaceId}`, 'ok')
+  } catch (e) {
+    msg($('mMsg'), '启动失败：' + e.message)
+  }
+  $('mLaunch').disabled = false
+}
+
 // ---------------- Dispatch ----------------
 $('dGo').onclick = async () => {
   const topicId = $('dTopic').value
@@ -309,8 +358,10 @@ async function refreshBoard() {
   try {
     const res = await req('topics.list')
     const topics = res?.topics || []
-    $('dTopic').innerHTML = topics.map((t) =>
+    const topicOpts = topics.map((t) =>
       `<option value="${t.topic.id}">${t.topic.goal}</option>`).join('')
+    $('dTopic').innerHTML = topicOpts
+    $('mTopic').innerHTML = topicOpts
 
     if (!topics.length) { $('board').textContent = '无话题'; return }
 
@@ -345,9 +396,11 @@ async function refreshProjects() {
   try {
     const res = await req('projects.list')
     const projects = res?.projects || []
-    $('dProject').innerHTML = projects.length
+    const projOpts = projects.length
       ? projects.map((p) => `<option value="${p.id}">${p.name}</option>`).join('')
       : '<option value="">没有 git 项目</option>'
+    $('dProject').innerHTML = projOpts
+    $('mProject').innerHTML = projOpts
   } catch (e) {
     $('dProject').innerHTML = '<option value="">加载项目失败</option>'
   }
@@ -357,7 +410,7 @@ async function refreshProjects() {
 refreshLedger()
 setInterval(refreshLedger, 5000)
 // 清单与看板也定时自愈：面板页可能比数据活得久
-setInterval(() => { refreshBots(); refreshBoard() }, 8000)
+setInterval(() => { refreshBots(); refreshBoard(); refreshQueue() }, 8000)
 </script>
 </body>
 </html>
