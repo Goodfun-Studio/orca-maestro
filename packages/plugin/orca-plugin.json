@@ -39,6 +39,11 @@
         "when": "global"
       },
       {
+        "id": "maestro.registerWorker",
+        "title": "注册 Worker",
+        "when": "global"
+      },
+      {
         "id": "maestro.startLine",
         "title": "派活",
         "when": "global"

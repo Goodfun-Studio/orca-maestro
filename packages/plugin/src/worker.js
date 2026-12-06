@@ -179,59 +179,112 @@ export async function main({ orca }) {
       message: `话题 ${topicId} 已创建`,
     })
   })
-  
-  // 命令：派活
-  orca.commands.register('maestro.startLine', async () => {
-    // 1. 获取输入
-    const topicId = await orca.prompt('话题 ID')
-    if (!topicId) return
-    
-    const lineId = await orca.prompt('线 ID（如 line-ui）')
-    if (!lineId) return
+
+  // 命令：注册 worker
+  orca.commands.register('maestro.registerWorker', async () => {
+    const botId = await orca.prompt('Worker Bot ID（如 worker-fe）')
+    if (!botId) return
     
     const role = await orca.prompt('角色（如 frontend-dev）')
     if (!role) return
     
-    const spec = await orca.prompt('任务说明')
-    if (!spec) return
-    
-    const acceptanceText = await orca.prompt('验收标准（每行一条）')
-    if (!acceptanceText) return
-    
-    const acceptance = acceptanceText.split('\n').filter(line => line.trim())
+    const description = await orca.prompt('描述（可选）', { required: false })
     
     try {
-      // 2. 调 ledger API 创建线，拿 lineToken
+      await ledger.fetch('/worker', {
+        method: 'POST',
+        body: JSON.stringify({
+          botId,
+          role,
+          description: description || '',
+        }),
+      })
+      
+      await orca.notifications.show({
+        title: 'Maestro',
+        message: `Worker ${botId} 已注册`,
+      })
+    } catch (err) {
+      await orca.notifications.show({
+        title: 'Maestro 错误',
+        message: err.message,
+        type: 'error',
+      })
+    }
+  })
+  
+  // 命令：派活
+  orca.commands.register('maestro.startLine', async () => {
+    try {
+      // 1. 获取话题 ID
+      const topicId = await orca.prompt('话题 ID')
+      if (!topicId) return
+      
+      const lineId = await orca.prompt('线 ID（如 line-ui）')
+      if (!lineId) return
+      
+      // 2. 获取 worker 清单
+      const { workers } = await ledger.fetch('/workers')
+      
+      if (workers.length === 0) {
+        await orca.notifications.show({
+          title: 'Maestro',
+          message: '没有注册的 worker，请先注册',
+          type: 'warning',
+        })
+        return
+      }
+      
+      // 3. 让用户选择 worker
+      const workerChoices = workers.map(w => `${w.botId} (${w.role})`)
+      const selectedIndex = await orca.select('选择 Worker', workerChoices)
+      if (selectedIndex === undefined) return
+      
+      const selectedWorker = workers[selectedIndex]
+      
+      // 4. 获取任务说明和验收标准
+      const spec = await orca.prompt('任务说明')
+      if (!spec) return
+      
+      const acceptanceText = await orca.prompt('验收标准（每行一条）')
+      if (!acceptanceText) return
+      
+      const acceptance = acceptanceText.split('\n').filter(line => line.trim())
+      
+      // 5. 调 ledger API 创建线，拿 lineToken
       const { lineId: createdLineId, token: lineToken } = await ledger.startLine(topicId, {
         id: lineId,
         topicId,
-        role,
+        workerId: selectedWorker.botId,  // 指定 worker
+        role: selectedWorker.role,
         spec,
         acceptance,
         status: 'draft',
       })
       
-      // 3. 创建 worktree
+      // 6. 创建 worktree
       const workspace = await orca.workspace.create({
         name: `${topicId}/${lineId}`,
         isolation: 'worktree',
       })
       
-      // 4. 存储映射
+      // 7. 存储映射
       await orca.storage.set(`workspace:${workspace.id}`, lineId)
-      await orca.storage.set(`line:${lineId}:role`, role)
+      await orca.storage.set(`line:${lineId}:role`, selectedWorker.role)
       await orca.storage.set(`line:${lineId}:acceptance`, acceptance)
       await orca.storage.set(`line:${lineId}:topicId`, topicId)
       await orca.storage.set(`line:${lineId}:token`, lineToken)
+      await orca.storage.set(`line:${lineId}:workerId`, selectedWorker.botId)
       
-      // 5. 启动 worker
+      // 8. 启动 worker
       await orca.agent.launch({
         workspaceId: workspace.id,
+        botId: selectedWorker.botId,  // 指定 bot
         env: {
           LEDGER_LINE_TOKEN: lineToken,
           LEDGER_TOPIC_ID: topicId,
           LEDGER_LINE_ID: lineId,
-          LEDGER_ROLE: role,
+          LEDGER_ROLE: selectedWorker.role,
           LEDGER_ACCEPTANCE: JSON.stringify(acceptance),
         },
         task: spec,
@@ -239,7 +292,7 @@ export async function main({ orca }) {
       
       await orca.notifications.show({
         title: 'Maestro',
-        message: `线 ${lineId} 已派活`,
+        message: `已派活给 ${selectedWorker.botId}`,
       })
     } catch (err) {
       await orca.notifications.show({

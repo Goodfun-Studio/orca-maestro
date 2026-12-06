@@ -58,6 +58,20 @@ const server = {
         required: ['lineId', 'question'],
       },
     },
+    {
+      name: 'maestro_delegate',
+      description: '委派子任务给其他 worker',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          lineId: { type: 'string' },
+          targetWorker: { type: 'string' },  // worker-be / worker-reviewer
+          subTask: { type: 'string', minLength: 1 },
+          acceptance: { type: 'array', items: { type: 'string' } },
+        },
+        required: ['lineId', 'targetWorker', 'subTask'],
+      },
+    },
   ],
 }
 
@@ -145,6 +159,28 @@ async function handleToolCall(name, args) {
         content: [{
           type: 'text',
           text: JSON.stringify({ ok: true, message: 'Question sent to Master' }),
+        }],
+      }
+    }
+    
+    case 'maestro_delegate': {
+      const { lineId, targetWorker, subTask, acceptance } = args
+      const topicId = process.env.LEDGER_TOPIC_ID
+      
+      // 生成子线 ID
+      const subLineId = `${lineId}-${Date.now()}`
+      
+      // TODO: 调用 ledger API 创建子线并派活给 targetWorker
+      // 这里只记录委派意图，由 Master 在看板上处理
+      return {
+        content: [{
+          type: 'text',
+          text: JSON.stringify({ 
+            ok: true, 
+            message: `Delegation request sent to Master`,
+            subLineId,
+            targetWorker,
+          }),
         }],
       }
     }

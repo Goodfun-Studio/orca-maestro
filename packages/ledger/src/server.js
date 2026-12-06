@@ -25,6 +25,7 @@ const TopicSchema = z.object({
 const LineSchema = z.object({
   id: z.string(),
   topicId: z.string(),
+  workerId: z.string().optional(),  // 分配给哪个 worker bot
   role: z.string(),
   spec: z.string().min(1),
   acceptance: z.array(z.string().min(1)).min(1),
@@ -152,6 +153,37 @@ class Store {
     const validated = LedgerEntrySchema.parse(entry)
     const path = join(this.topicDir(topicId), 'ledger.ndjson')
     await this.appendNDJSON(path, validated)
+  }
+
+  // Worker 管理
+  async getWorkers() {
+    const workersPath = join(this.ledgerDir, 'workers.json')
+    try {
+      return await this.readJSON(workersPath)
+    } catch (err) {
+      if (err.code === 'ENOENT') return []
+      throw err
+    }
+  }
+
+  async registerWorker(worker) {
+    const workers = await this.getWorkers()
+    // 去重
+    const existing = workers.findIndex(w => w.botId === worker.botId)
+    if (existing >= 0) {
+      workers[existing] = worker
+    } else {
+      workers.push(worker)
+    }
+    const workersPath = join(this.ledgerDir, 'workers.json')
+    await this.writeJSON(workersPath, workers)
+  }
+
+  async unregisterWorker(botId) {
+    const workers = await this.getWorkers()
+    const filtered = workers.filter(w => w.botId !== botId)
+    const workersPath = join(this.ledgerDir, 'workers.json')
+    await this.writeJSON(workersPath, filtered)
   }
 }
 
@@ -320,7 +352,35 @@ async function createServer(ledgerDir = LEDGER_DIR) {
     return { ok: true, rejectCount: line.rejectCount, needsOwnerAttention }
   })
 
-  // POST /topic/:topicId/line/:lineId/accept - 验收通过
+  // GET /workers — 获取 worker 清单
+  fastify.get('/workers', async (request, reply) => {
+    const workers = await store.getWorkers()
+    return { workers }
+  })
+
+  // POST /worker — 注册 worker
+  fastify.post('/worker', async (request, reply) => {
+    const WorkerSchema = z.object({
+      botId: z.string().min(1),
+      role: z.string().min(1),
+      skills: z.array(z.string()).optional(),
+      description: z.string().optional(),
+    })
+
+    const data = WorkerSchema.parse(request.body)
+    await store.registerWorker(data)
+
+    return { ok: true, botId: data.botId }
+  })
+
+  // DELETE /worker/:botId — 注销 worker
+  fastify.delete('/worker/:botId', async (request, reply) => {
+    const { botId } = request.params
+    await store.unregisterWorker(botId)
+    return { ok: true }
+  })
+
+  // POST /topic/:topicId/line/:lineId/accept — 验收通过
   fastify.post('/topic/:topicId/line/:lineId/accept', async (request, reply) => {
     const { topicId, lineId } = request.params
     const AcceptSchema = z.object({
