@@ -359,5 +359,116 @@ export async function main({ orca }) {
     }
   })
   
+  // 注册 ledger 控制命令
+  await registerLedgerCommands(orca)
+  
   console.log('Maestro worker ready.')
+}
+
+// ==========================================
+// Ledger 守护进程控制
+// ==========================================
+
+async function checkLedgerStatus() {
+  try {
+    const port = await readFile(join(LEDGER_DIR, 'port'), 'utf-8')
+    const token = await readFile(join(LEDGER_DIR, 'token'), 'utf-8')
+    const res = await fetch(`http://127.0.0.1:${port}/health`, {
+      headers: { 'Authorization': `Bearer ${token}` },
+      signal: AbortSignal.timeout(2000),
+    })
+    return { running: res.ok, port }
+  } catch (err) {
+    return { running: false, error: err.message }
+  }
+}
+
+export async function registerLedgerCommands(orca) {
+  // 启动 ledger
+  orca.commands.register('maestro.startLedger', async () => {
+    const status = await checkLedgerStatus()
+    if (status.running) {
+      await orca.notifications.show({
+        title: 'Maestro',
+        message: `Ledger 已在运行 (端口 ${status.port})`,
+      })
+      return
+    }
+    
+    try {
+      const { spawn } = await import('node:child_process')
+      const cliPath = new URL('../../ledger/src/server.js', import.meta.url).pathname
+      
+      const child = spawn('node', [cliPath], {
+        detached: true,
+        stdio: 'ignore',
+        env: { ...process.env },
+      })
+      child.unref()
+      
+      // 等待启动
+      for (let i = 0; i < 10; i++) {
+        await new Promise(resolve => setTimeout(resolve, 500))
+        const check = await checkLedgerStatus()
+        if (check.running) {
+          await orca.notifications.show({
+            title: 'Maestro',
+            message: `✓ Ledger 已启动 (端口 ${check.port})`,
+          })
+          return
+        }
+      }
+      
+      throw new Error('启动超时')
+    } catch (err) {
+      await orca.notifications.show({
+        title: 'Maestro 错误',
+        message: `启动失败: ${err.message}`,
+        type: 'error',
+      })
+    }
+  })
+  
+  // 停止 ledger
+  orca.commands.register('maestro.stopLedger', async () => {
+    const status = await checkLedgerStatus()
+    if (!status.running) {
+      await orca.notifications.show({
+        title: 'Maestro',
+        message: 'Ledger 未运行',
+      })
+      return
+    }
+    
+    try {
+      const port = status.port
+      const token = await readFile(join(LEDGER_DIR, 'token'), 'utf-8')
+      await fetch(`http://127.0.0.1:${port}/shutdown`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${token}` },
+      })
+      
+      await orca.notifications.show({
+        title: 'Maestro',
+        message: '✓ Ledger 已停止',
+      })
+    } catch (err) {
+      await orca.notifications.show({
+        title: 'Maestro 错误',
+        message: `停止失败: ${err.message}`,
+        type: 'error',
+      })
+    }
+  })
+  
+  // 查询状态
+  orca.commands.register('maestro.ledgerStatus', async () => {
+    const status = await checkLedgerStatus()
+    await orca.notifications.show({
+      title: 'Maestro',
+      message: status.running
+        ? `✓ Ledger 运行中 (端口 ${status.port})`
+        : `✗ Ledger 未运行`,
+    })
+  })
 }

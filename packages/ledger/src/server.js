@@ -437,6 +437,17 @@ async function createServer(ledgerDir = LEDGER_DIR) {
   // GET /health
   fastify.get('/health', async () => ({ ok: true }))
 
+  // POST /shutdown — 优雅关闭（仅接受 global token）
+  fastify.post('/shutdown', async (request, reply) => {
+    reply.send({ ok: true, message: 'Shutting down...' })
+    
+    // 延迟关闭，让响应先发出去
+    setTimeout(async () => {
+      await fastify.close()
+      process.exit(0)
+    }, 100)
+  })
+
   return fastify
 }
 

@@ -52,6 +52,21 @@
         "id": "maestro.verdict",
         "title": "下判决",
         "when": "global"
+      },
+      {
+        "id": "maestro.startLedger",
+        "title": "启动 Ledger",
+        "when": "global"
+      },
+      {
+        "id": "maestro.stopLedger",
+        "title": "停止 Ledger",
+        "when": "global"
+      },
+      {
+        "id": "maestro.ledgerStatus",
+        "title": "Ledger 状态",
+        "when": "global"
       }
     ],
     "hooks": [
