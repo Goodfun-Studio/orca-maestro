@@ -68,15 +68,23 @@
     <div id="orgList" class="muted">加载中…</div>
     <div class="card" style="margin-top:8px">
       <div class="tiny muted" style="margin-bottom:6px">提议新 bot（Orca 会让你确认后才创建；建好后在上面绑进组织）</div>
-      <input id="bName" placeholder="bot 名，如 reviewer-1" />
+      <select id="bTemplate"></select>
+      <input id="bName" placeholder="bot 名，如 master-1" />
       <input id="bPurpose" placeholder="职责，一句话（写进 SOUL.md 首行）" />
       <select id="bAgent">
         <option value="pi">pi</option>
         <option value="claude">claude</option>
         <option value="codex">codex</option>
       </select>
-      <button id="bPropose">提议 bot</button>
+      <button id="bPropose">生成创建载荷</button>
       <div id="bMsg"></div>
+      <div id="bOut" style="display:none">
+        <div class="tiny muted" style="margin:6px 0">① 粘贴到 Orca 的「创建 bot」对话框</div>
+        <pre id="bFields" class="tiny" style="white-space:pre-wrap;background:var(--orca-muted,#f3f4f6);padding:6px;border-radius:6px;margin:0 0 6px"></pre>
+        <div class="tiny muted" style="margin-bottom:6px">② 或者发给任一已有 bot，让它替你建</div>
+        <pre id="bMsg2" class="tiny" style="white-space:pre-wrap;background:var(--orca-muted,#f3f4f6);padding:6px;border-radius:6px;margin:0"></pre>
+        <button id="bCopy" style="margin-top:6px">复制②</button>
+      </div>
     </div>
   </section>
 
@@ -268,6 +276,39 @@ window.removeWorker = async (botId) => {
   } catch (e) { alert('移除失败：' + e.message) }
 }
 
+let botTemplates = []
+
+async function loadTemplates() {
+  try {
+    const res = await req('bots.templates')
+    botTemplates = res?.templates || []
+    $('bTemplate').innerHTML = botTemplates
+      .map((t) => `<option value="${t.id}">${esc(t.label)}</option>`).join('')
+    applyTemplate()
+  } catch {}
+}
+
+function applyTemplate() {
+  const t = botTemplates.find((x) => x.id === $('bTemplate').value)
+  if (!t) return
+  $('bPurpose').value = t.purpose || ''
+  if (t.agent) $('bAgent').value = t.agent
+  if (!$('bName').value) {
+    $('bName').placeholder = `bot 名，如 ${t.id}-1`
+  }
+}
+
+$('bCopy').onclick = async () => {
+  try {
+    await navigator.clipboard.writeText($('bMsg2').textContent)
+    msg($('bMsg'), '已复制，去 bot 的聊天里粘贴', 'ok')
+  } catch {
+    msg($('bMsg'), '复制失败，手动选中上面的文字吧')
+  }
+}
+
+$('bTemplate').onchange = applyTemplate
+
 $('bPropose').onclick = async () => {
   const name = $('bName').value.trim()
   const purpose = $('bPurpose').value.trim()
@@ -275,7 +316,12 @@ $('bPropose').onclick = async () => {
   $('bPropose').disabled = true
   msg($('bMsg'), '提交中…', 'muted')
   try {
-    await req('bots.propose', { name, purpose, agent: $('bAgent').value })
+    await req('bots.propose', {
+      name,
+      purpose,
+      agent: $('bAgent').value,
+      templateId: $('bTemplate').value,
+    })
     msg($('bMsg'), '已提交，去 Orca 里点“创建 bot”，然后回来绑进组织', 'ok')
     $('bName').value = ''; $('bPurpose').value = ''
   } catch (e) { msg($('bMsg'), '提议失败：' + e.message) }
@@ -416,6 +462,7 @@ async function refreshAll() {
 
 // ---------------- boot ----------------
 refreshLedger()
+loadTemplates()
 setInterval(refreshLedger, 5000)
 setInterval(() => { refreshOrgs(); refreshBoard(); refreshQueue() }, 8000)
 </script>

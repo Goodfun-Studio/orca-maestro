@@ -1,8 +1,9 @@
 import { readFile, writeFile, mkdir, copyFile, rename } from 'node:fs/promises'
-import { join } from 'node:path'
+import { join, dirname } from 'node:path'
 import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { spawn } from 'node:child_process'
+import { BOT_TEMPLATES, findTemplate, templateToArgs } from './bot-templates.js'
 
 const LEDGER_DIR = join(homedir(), '.orca-ledger')
 
@@ -41,12 +42,17 @@ const ORCA_BIN_CANDIDATES = [
 async function orcaCli(args, timeoutMs = 20000) {
   const { execFile } = await import('node:child_process')
   const bins = [...ORCA_BIN_CANDIDATES, 'orca']
-  let lastErr
+  const errors = []
   for (const bin of bins) {
     try {
+      // Orca CLI 有些子命令会内部再 spawn `orca`，所以把它所在目录塞进 PATH
+      const dir = bin.includes('/') ? dirname(bin) : ''
+      const env = dir
+        ? { ...process.env, PATH: `${dir}:${process.env.PATH || ''}` }
+        : process.env
       return await new Promise((resolve, reject) => {
-        execFile(bin, args, { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 }, (err, stdout) => {
-          if (err) return reject(err)
+        execFile(bin, args, { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024, env }, (err, stdout) => {
+          if (err) return reject(new Error(`${bin}: ${err.message}`))
           try {
             resolve(JSON.parse(stdout))
           } catch {
@@ -55,10 +61,10 @@ async function orcaCli(args, timeoutMs = 20000) {
         })
       })
     } catch (err) {
-      lastErr = err
+      errors.push(err.message)
     }
   }
-  throw lastErr
+  throw new Error(`orca CLI 不可用。尝试过：\n${errors.join('\n')}`)
 }
 
 /** Orca 里真实的 bot 列表（形状做防御式映射，不同版本字段可能不同） */
@@ -571,6 +577,60 @@ export default async function activate(orca) {
   })
 
   // 话题
+  // bot 模板清单（面板预填用）
+  orca.panels.handle('bots.templates', async () => ({
+    templates: BOT_TEMPLATES.map(({ soulHints, ...rest }) => rest),
+  }))
+
+  // 提议新 bot（Orca 只能提议，由你在 Orca 里点“创建”）
+  orca.panels.handle('bots.propose', async ({ name, purpose, agent, templateId }) => {
+    const n = String(name || '').trim()
+    if (!n) throw Object.assign(new Error('bot 名不能为空'), { code: 'invalid_params' })
+
+    const template = findTemplate(templateId || 'blank')
+    if (!template) throw Object.assign(new Error(`未知模板：${templateId}`), { code: 'invalid_params' })
+
+    const usePurpose = String(purpose || template.purpose || '').trim()
+    if (!usePurpose) throw Object.assign(new Error('职责不能为空'), { code: 'invalid_params' })
+
+    const args = templateToArgs(template, { name: n, purpose: usePurpose, agent })
+    const extra = template.soulHints?.length
+      ? `\n\n纪律：\n${template.soulHints.map((h, i) => `${i + 1}. ${h}`).join('\n')}`
+      : ''
+    const fields = {
+      name: n,
+      purpose: usePurpose,
+      watches: template.watches,
+      does: template.does,
+      reports: template.reports,
+      agent: agent || template.agent,
+      role: template.role,
+    }
+
+    // Orca 只允许「从 bot 的 chat 里」创建 bot，插件造不出来：
+    // 先试一次，失败就把可粘贴的载荷还给面板
+    try {
+      const res = await orcaCli([...args, '--json'])
+      return { mode: 'offered', ...(res?.result ?? res), fields }
+    } catch (err) {
+      const manual = /bot's chat|spawn orca ENOENT/i.test(err.message)
+      if (!manual) throw err
+      return {
+        mode: 'manual',
+        fields,
+        cliArgs: [...args, '--json'].map((a) => (a.includes(' ') ? JSON.stringify(a) : a)).join(' '),
+        botChatMessage:
+          `用 orca bot create 帮我建一个 bot，名字用「${n}」。` +
+          `\n\n职责（SOUL.md 首行）：${usePurpose}${extra}` +
+          (template.watches ? `\n\n它盯什么：${template.watches}` : '') +
+          (template.does ? `\n\n它做什么：${template.does}` : '') +
+          (template.reports ? `\n\n它回报什么：${template.reports}` : '') +
+          `\n\nagent 用 ${fields.agent}。建好后告诉我，我会把它绑进组织。`,
+        note: 'Orca 只允许从 bot 的 chat 里创建 bot。把下面两段之一交给 Orca：粘贴字段到创建对话框，或发给任一已有 bot 让它建。',
+      }
+    }
+  })
+
   orca.panels.handle('topics.list', async () => {
     const l = await ledger()
     const { topicIds } = await l.call('/topics')
