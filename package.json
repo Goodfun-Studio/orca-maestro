@@ -1,0 +1,33 @@
+{
+  "name": "orca-maestro-workspace",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Master/Worker 编排治理层 - 99% 强制力台账管理 + Orca 插件",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "test": "npm run test --workspaces --if-present",
+    "ledger:start": "npm run start -w packages/ledger",
+    "ledger:status": "npm run status -w packages/ledger",
+    "ledger:test": "npm run test -w packages/ledger",
+    "plugin:dev": "npm run dev -w packages/plugin"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "keywords": [
+    "orca",
+    "maestro",
+    "ledger",
+    "master-worker",
+    "orchestration",
+    "governance"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Goodfun-Studio/orca-maestro.git"
+  },
+  "author": "Goodfun Studio",
+  "license": "MIT"
+}

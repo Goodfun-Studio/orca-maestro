@@ -1,0 +1,87 @@
+{
+  "manifestVersion": 2,
+  "id": "maestro",
+  "name": "Maestro",
+  "version": "0.1.0",
+  "description": "Master/Worker 编排治理层：接活、拆线、派活、验收、打回、升级",
+  "engines": {
+    "orca": ">=1.4.291"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.js",
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "workspace:write" },
+    { "kind": "workspace:create" },
+    { "kind": "agent:read" },
+    { "kind": "agent:launch" },
+    { "kind": "terminal:send" },
+    { "kind": "terminal:read" },
+    { "kind": "storage:own" },
+    { "kind": "settings:own" },
+    { "kind": "notifications:show" }
+  ],
+  "contributes": {
+    "panels": [
+      {
+        "id": "board",
+        "title": "Maestro",
+        "icon": "layers",
+        "entry": "src/panel.jsx",
+        "ui": "components"
+      }
+    ],
+    "commands": [
+      {
+        "id": "maestro.topic",
+        "title": "新建话题",
+        "when": "global"
+      },
+      {
+        "id": "maestro.startLine",
+        "title": "派活",
+        "when": "global"
+      },
+      {
+        "id": "maestro.verdict",
+        "title": "下判决",
+        "when": "global"
+      }
+    ],
+    "hooks": [
+      {
+        "event": "agent.prompt.before"
+      },
+      {
+        "event": "agent.tool.after"
+      }
+    ],
+    "events": [
+      {
+        "on": "agent.status.changed"
+      }
+    ],
+    "mcpServers": [
+      {
+        "name": "maestro",
+        "command": "node",
+        "args": ["${pluginDir}/src/mcp-server.js"]
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "needs-you",
+        "command": "maestro.topic"
+      }
+    ],
+    "settings": [
+      {
+        "id": "roles",
+        "title": "角色注册表",
+        "type": "object",
+        "default": {}
+      }
+    ]
+  }
+}

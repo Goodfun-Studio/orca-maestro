@@ -1,0 +1,22 @@
+{
+  "name": "orca-ledger",
+  "version": "0.1.0",
+  "description": "台账守护进程 - orca-maestro 的权威数据层",
+  "type": "module",
+  "bin": {
+    "orca-ledger": "./src/cli.js"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "test": "node --test test/*.test.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "fastify": "^5.1.0",
+    "zod": "^3.24.1"
+  },
+  "devDependencies": {}
+}

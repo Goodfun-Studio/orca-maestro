@@ -1,0 +1,12 @@
+{
+  "name": "orca-maestro",
+  "version": "0.1.0",
+  "description": "Orca 插件：Master/Worker 编排治理层",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "zod": "^3.24.1"
+  }
+}
