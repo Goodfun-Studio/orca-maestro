@@ -3,7 +3,7 @@
 // 身份来源：从 cwd 向上找 .orca-maestro/line.json（插件派活时写入）
 // 环境变量 LEDGER_LINE_TOKEN / LEDGER_LINE_ID 可覆盖，便于手动测试
 
-import { readFile, access } from 'node:fs/promises'
+import { readFile, writeFile, access } from 'node:fs/promises'
 import { join, dirname } from 'node:path'
 import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
@@ -45,8 +45,12 @@ async function context() {
     return cached
   }
   const marker = await findMarker(process.cwd())
-  if (!marker) throw new Error('找不到 .orca-maestro/line.json 或 master.json：这不是 maestro 派活的 workspace')
-  cached = marker
+  if (marker) {
+    cached = marker
+    return cached
+  }
+  // 普通 Orca 会话：没有身份标记，只能开题（投递到收件箱）
+  cached = { kind: 'session', cwd: process.cwd() }
   return cached
 }
 
@@ -62,6 +66,38 @@ async function ledgerPost(path, body, token) {
   if (!res.ok) throw new Error(`ledger ${res.status}: ${text.slice(0, 300)}`)
   return text ? JSON.parse(text) : {}
 }
+
+const SESSION_TOOLS = [
+  {
+    name: 'maestro_masters',
+    description:
+      '列出可担任 master 的 bot（名字、职责、绑定角色）。开题前先看，把选择给用户确认。',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'maestro_open_topic',
+    description:
+      '把一个聊明白的话题交给指定 master 并开题。必须先在对话里与用户确认用哪个 master，以及目标/边界/验收标准。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        masterBotId: { type: 'string', minLength: 1 },
+        goal: { type: 'string', minLength: 1 },
+        boundaries: { type: 'string' },
+        acceptance: { type: 'array', items: { type: 'string' } },
+      },
+      required: ['masterBotId', 'goal', 'acceptance'],
+    },
+  },
+  {
+    name: 'maestro_topic_status',
+    description: '看已有话题及其线状态（只读）。',
+    inputSchema: {
+      type: 'object',
+      properties: { topicId: { type: 'string' } },
+    },
+  },
+]
 
 const MASTER_TOOLS = [
   {
@@ -93,6 +129,57 @@ const MASTER_TOOLS = [
     inputSchema: { type: 'object', properties: {} },
   },
 ]
+
+
+// ============================================================
+// 只读：直接读台账文件（普通会话没有 token）
+// ============================================================
+
+async function readJSONFile(p) {
+  try {
+    return JSON.parse(await readFile(p, 'utf-8'))
+  } catch {
+    return null
+  }
+}
+
+async function readBots() {
+  return (await readJSONFile(join(LEDGER_DIR, 'bots.json'))) || []
+}
+
+async function readTopicIds() {
+  const { readdir } = await import('node:fs/promises')
+  try {
+    const entries = await readdir(LEDGER_DIR, { withFileTypes: true })
+    return entries.filter((e) => e.isDirectory() && e.name.startsWith('topic')).map((e) => e.name)
+  } catch {
+    return []
+  }
+}
+
+async function readTopic(topicId) {
+  const topic = await readJSONFile(join(LEDGER_DIR, topicId, 'topic.json'))
+  if (!topic) return null
+  const { readdir } = await import('node:fs/promises')
+  let lines = []
+  try {
+    const files = await readdir(join(LEDGER_DIR, topicId, 'lines'))
+    for (const f of files.filter((x) => x.endsWith('.json'))) {
+      const l = await readJSONFile(join(LEDGER_DIR, topicId, 'lines', f))
+      if (l) lines.push(l)
+    }
+  } catch {}
+  return { topic, lines }
+}
+
+async function deliverOpenTopic(req) {
+  const dir = join(homedir(), '.orca-maestro', 'inbox')
+  const { mkdir } = await import('node:fs/promises')
+  await mkdir(dir, { recursive: true })
+  const name = `open-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}.json`
+  await writeFile(join(dir, name), JSON.stringify(req, null, 2))
+  return { file: name, dir }
+}
 
 const TOOLS = [
   {
@@ -197,6 +284,72 @@ async function callTool(name, args = {}) {
       return { ok: true, subLineId, message: '已在话题下登记子线，等待 Master 派活' }
     }
 
+    case 'maestro_masters': {
+      const bots = await readBots()
+      const masters = bots.filter((b) => b.kind === 'master')
+      return {
+        masters: masters.map((b) => ({
+          botId: b.botId,
+          botName: b.botName,
+          role: b.role,
+          purpose: b.purpose,
+          projectId: b.projectId || '',
+        })),
+        note: masters.length
+          ? '把选择与理由给用户确认，确认后再调用 maestro_open_topic'
+          : '还没有绑定任何 master。请让用户在 Maestro 面板把某个 bot 的 kind 设为 master。',
+      }
+    }
+
+    case 'maestro_open_topic': {
+      if (ctx.kind !== 'session') throw new Error('只有普通会话能开题（master/worker 请用各自工具）')
+      const { masterBotId, goal, boundaries, acceptance } = args
+      const acc = (acceptance || []).map((a) => String(a).trim()).filter(Boolean)
+      if (!acc.length) throw new Error('验收标准不能为空')
+      const bots = await readBots()
+      const master = bots.find((b) => b.botId === masterBotId)
+      if (!master) throw new Error(`未绑定的 bot：${masterBotId}`)
+      if (master.kind !== 'master') {
+        throw new Error(`${master.botName || masterBotId} 当前不是 master，先让用户在面板改 kind`)
+      }
+      const out = await deliverOpenTopic({
+        masterBotId,
+        goal: String(goal).trim(),
+        boundaries: String(boundaries || ''),
+        acceptance: acc,
+        requestedBy: ctx.cwd,
+        createdAt: Date.now(),
+      })
+      return {
+        ok: true,
+        ...out,
+        note: '已投递到收件箱，插件会在数秒内开题并启动 master。用 maestro_topic_status 看结果。',
+      }
+    }
+
+    case 'maestro_topic_status': {
+      const ids = args.topicId ? [args.topicId] : await readTopicIds()
+      const out = []
+      for (const id of ids) {
+        const data = await readTopic(id)
+        if (!data) continue
+        out.push({
+          topicId: id,
+          goal: data.topic.goal,
+          status: data.topic.status,
+          lines: data.lines.map((l) => ({
+            lineId: l.id,
+            bot: l.botName || l.botId || '',
+            role: l.role,
+            status: l.status,
+            rejectCount: l.rejectCount || 0,
+            evidence: l.evidence?.length ?? 0,
+          })),
+        })
+      }
+      return { topics: out }
+    }
+
     case 'maestro_bots': {
       if (ctx.kind !== 'master') throw new Error('只有 master 能查 bot 清单')
       const port = (await readFile(join(LEDGER_DIR, 'port'), 'utf-8')).trim()
@@ -292,7 +445,7 @@ async function handle(msg) {
       let tools = TOOLS
       try {
         const ctx = await context()
-        tools = ctx.kind === 'master' ? MASTER_TOOLS : TOOLS
+        tools = ctx.kind === 'master' ? MASTER_TOOLS : ctx.kind === 'session' ? SESSION_TOOLS : TOOLS
       } catch {}
       return send({ jsonrpc: '2.0', id, result: { tools } })
     }

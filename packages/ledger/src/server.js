@@ -462,6 +462,8 @@ async function createServer(ledgerDir = LEDGER_DIR) {
       kind: z.enum(['master', 'worker']).default('worker'),
       role: z.string().default(''),
       purpose: z.string().default(''),
+      projectId: z.string().default(''),
+      agent: z.string().default(''),
     })
     const bot = BotSchema.parse(request.body)
     await store.registerBot(bot)

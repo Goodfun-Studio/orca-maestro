@@ -1,4 +1,4 @@
-import { readFile, writeFile, mkdir, copyFile } from 'node:fs/promises'
+import { readFile, writeFile, mkdir, copyFile, rename } from 'node:fs/promises'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
@@ -271,6 +271,145 @@ async function pollDispatchQueue(orca) {
 }
 
 // ============================================================
+// 收件箱：普通会话里聊出话题后，用文件投递（普通会话没有 token）
+// 目录：~/.orca-maestro/inbox → 插件校验并执行 → done/ 或 failed/
+// ============================================================
+
+const INBOX_ROOT = join(homedir(), '.orca-maestro')
+const INBOX_DIR = join(INBOX_ROOT, 'inbox')
+const INBOX_RESULT = join(INBOX_ROOT, 'last-result.json')
+const DONE_DIR = join(INBOX_DIR, 'done')
+const FAILED_DIR = join(INBOX_DIR, 'failed')
+
+async function firstGitProject(orca) {
+  const res = await orca.host.call('project.list', {})
+  return res.projects.find((p) => p.kind === 'git' && !p.hidden) || null
+}
+
+/** 开题 + 起 master：校验 → 建话题 → 建 master worktree → 写 master.json → 拉 agent */
+async function openTopic(orca, req) {
+  const goal = String(req.goal || '').trim()
+  const acceptance = (req.acceptance || []).map((a) => String(a).trim()).filter(Boolean)
+  if (!goal) throw new Error('goal 不能为空')
+  if (!acceptance.length) throw new Error('验收标准不能为空')
+  if (!req.masterBotId) throw new Error('必须指定一个 master bot')
+
+  const l = await ledger()
+  const { bots } = await l.call('/bots')
+  const master = bots.find((b) => b.botId === req.masterBotId)
+  if (!master) throw new Error(`未绑定的 bot：${req.masterBotId}`)
+  if (master.kind !== 'master') throw new Error(`${master.botName || master.botId} 不是 master（当前 ${master.kind || '未绑定'}）`)
+
+  // 项目：优先 master 绑定的项目，否则用第一个未隐藏的 git 项目
+  let projectId = master.projectId
+  if (!projectId) {
+    const p = await firstGitProject(orca)
+    if (!p) throw new Error('没有可用的 git 项目')
+    projectId = p.id
+  }
+  const agent = master.agent || req.agent || 'pi'
+
+  const topicId = `topic-${Date.now().toString(36)}`
+  await l.call('/topic', {
+    method: 'POST',
+    body: JSON.stringify({
+      id: topicId,
+      goal,
+      boundaries: String(req.boundaries || ''),
+      acceptance,
+      status: 'running',
+      createdAt: Date.now(),
+    }),
+  })
+
+  const { masterToken } = await l.call(`/topic/${topicId}/master-token`, { method: 'POST', body: '{}' })
+
+  let soul = ''
+  try {
+    soul = await readFile(fileURLToPath(new URL('../roles/master.md', import.meta.url)), 'utf-8')
+  } catch {}
+
+  const prompt = [
+    soul,
+    `## 话题\n\n- topicId: \`${topicId}\`\n- 目标：${goal}`,
+    req.boundaries ? `- 边界：${req.boundaries}` : '',
+    `- 验收标准：\n${acceptance.map((a, i) => `  ${i + 1}. ${a}`).join('\n')}`,
+    '',
+    '## 你要做的事',
+    '先 `maestro_bots` 看有哪些 worker，然后拆线、逐条 `maestro_dispatch` 申报。',
+    '申报只是排队，插件会建 worktree 并拉起 worker。拆完就结束本轮。',
+  ].filter(Boolean).join('\n')
+
+  const ws = await orca.host.call('workspace.create', {
+    projectId,
+    name: `${topicId}/master`,
+    agent,
+    prompt,
+  })
+
+  const list = await orca.host.call('workspace.list', {})
+  const row = list.workspaces.find((w) => w.id === ws.workspaceId)
+  if (row?.path) {
+    const dir = join(row.path, '.orca-maestro')
+    await mkdir(dir, { recursive: true })
+    await copyFile(fileURLToPath(new URL('./mcp-server.js', import.meta.url)), join(dir, 'mcp-server.js'))
+    await writeFile(
+      join(dir, 'master.json'),
+      JSON.stringify({ topicId, masterToken, agent, projectId }, null, 2),
+      { mode: 0o600 }
+    )
+    await writeFile(join(dir, '.gitignore'), '*\n').catch(() => {})
+  }
+
+  return { topicId, workspaceId: ws.workspaceId, path: row?.path, master: master.botName || master.botId }
+}
+
+async function processInbox(orca) {
+  const { readdir } = await import('node:fs/promises')
+  let files = []
+  try {
+    files = await readdir(INBOX_DIR)
+  } catch {
+    return
+  }
+  // 只处理 open-*.json；结果文件在收件箱外层，避免被当请求
+  for (const f of files.filter((x) => /^open-.*\.json$/.test(x))) {
+    const src = join(INBOX_DIR, f)
+    let req
+    try {
+      req = JSON.parse(await readFile(src, 'utf-8'))
+    } catch (err) {
+      await mkdir(FAILED_DIR, { recursive: true }).catch(() => {})
+      await rename(src, join(FAILED_DIR, f)).catch(() => {})
+      continue
+    }
+
+    try {
+      const result = await openTopic(orca, req)
+      await mkdir(DONE_DIR, { recursive: true }).catch(() => {})
+      await writeFile(
+        INBOX_RESULT,
+        JSON.stringify({ at: Date.now(), file: f, ok: true, ...result }, null, 2)
+      )
+      await rename(src, join(DONE_DIR, f)).catch(() => {})
+      orca.log(`open-topic ${result.topicId} → master ${result.master} @ ${result.path}`)
+      await orca.host.call('notifications.show', {
+        title: 'Maestro',
+        body: `话题已开：${result.topicId}，master 已启动`,
+      })
+    } catch (err) {
+      await mkdir(FAILED_DIR, { recursive: true }).catch(() => {})
+      await writeFile(
+        INBOX_RESULT,
+        JSON.stringify({ at: Date.now(), file: f, ok: false, error: err.message }, null, 2)
+      )
+      await rename(src, join(FAILED_DIR, f)).catch(() => {})
+      orca.log(`open-topic failed: ${err.message}`)
+    }
+  }
+}
+
+// ============================================================
 // activate
 // ============================================================
 
@@ -282,8 +421,12 @@ export default async function activate(orca) {
   orca.log('maestro worker activated')
 
   // 插件 worker 常驻（有 statusBar item），用它当派活队列的执行者
-  pollTimer = setInterval(() => pollDispatchQueue(orca).catch(() => {}), POLL_MS)
+  pollTimer = setInterval(() => {
+    pollDispatchQueue(orca).catch(() => {})
+    processInbox(orca).catch(() => {})
+  }, POLL_MS)
   pollDispatchQueue(orca).catch(() => {})
+  processInbox(orca).catch(() => {})
 
   // ---------- 面板请求入口 ----------
 
