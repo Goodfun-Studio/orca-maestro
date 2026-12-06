@@ -1,512 +1,312 @@
-import { readFile } from 'node:fs/promises'
-import { join, homedir } from 'node:path'
+import { readFile, writeFile, mkdir, copyFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { homedir } from 'node:os'
+import { spawn } from 'node:child_process'
 
 const LEDGER_DIR = join(homedir(), '.orca-ledger')
 
-let ledgerClient
+// ============================================================
+// Ledger 客户端（插件 worker 有完整 Node 权限，HTTP 直连）
+// ============================================================
 
-async function getLedgerClient() {
-  if (ledgerClient) return ledgerClient
-  
-  const port = await readFile(join(LEDGER_DIR, 'port'), 'utf-8')
-  const globalToken = await readFile(join(LEDGER_DIR, 'token'), 'utf-8')
-  
-  ledgerClient = {
-    baseURL: `http://127.0.0.1:${port}`,
-    headers: {
-      'Authorization': `Bearer ${globalToken}`,
-      'Content-Type': 'application/json',
-    },
-    
-    async fetch(path, options = {}) {
-      const res = await fetch(`${this.baseURL}${path}`, {
+async function ledger() {
+  const port = (await readFile(join(LEDGER_DIR, 'port'), 'utf-8')).trim()
+  const token = (await readFile(join(LEDGER_DIR, 'token'), 'utf-8')).trim()
+  const headers = {
+    Authorization: `Bearer ${token}`,
+    'Content-Type': 'application/json',
+  }
+  return {
+    port,
+    async call(path, options = {}) {
+      const res = await fetch(`http://127.0.0.1:${port}${path}`, {
         ...options,
-        headers: { ...this.headers, ...options.headers },
+        headers: { ...headers, ...(options.headers || {}) },
+        signal: AbortSignal.timeout(10000),
       })
-      if (!res.ok) {
-        const text = await res.text()
-        throw new Error(`Ledger API error: ${res.status} ${text}`)
-      }
-      return await res.json()
-    },
-    
-    async getTopic(topicId) {
-      return await this.fetch(`/topic/${topicId}`)
-    },
-    
-    async createTopic(topic) {
-      return await this.fetch('/topic', {
-        method: 'POST',
-        body: JSON.stringify(topic),
-      })
-    },
-    
-    async startLine(topicId, line) {
-      return await this.fetch(`/topic/${topicId}/line`, {
-        method: 'POST',
-        body: JSON.stringify(line),
-      })
-    },
-    
-    async reject(topicId, lineId, reason) {
-      return await this.fetch(`/topic/${topicId}/line/${lineId}/reject`, {
-        method: 'POST',
-        body: JSON.stringify({ reason }),
-      })
-    },
-    
-    async accept(topicId, lineId, data) {
-      return await this.fetch(`/topic/${topicId}/line/${lineId}/accept`, {
-        method: 'POST',
-        body: JSON.stringify(data),
-      })
+      const text = await res.text()
+      if (!res.ok) throw new Error(`ledger ${res.status}: ${text.slice(0, 300)}`)
+      return text ? JSON.parse(text) : {}
     },
   }
-  
-  return ledgerClient
 }
 
-// 注册 hooks
-export async function main({ orca }) {
-  console.log('Maestro worker starting...')
-  
-  const ledger = await getLedgerClient()
-  
-  // agent.prompt.before: 注入角色
-  orca.hooks.on('agent.prompt.before', async ({ workspaceId, prompt }) => {
-    try {
-      // 从 storage 查 workspaceId -> lineId -> role
-      const lineId = await orca.storage.get(`workspace:${workspaceId}`)
-      if (!lineId) return { prompt }
-      
-      const role = await orca.storage.get(`line:${lineId}:role`)
-      const acceptance = await orca.storage.get(`line:${lineId}:acceptance`)
-      
-      if (!role || !acceptance) return { prompt }
-      
-      // 读取角色人格
-      const soulPath = new URL(`../roles/${role}.md`, import.meta.url).pathname
-      let soul
-      try {
-        soul = await readFile(soulPath, 'utf-8')
-      } catch (err) {
-        console.warn(`Role ${role} not found, skipping injection`)
-        return { prompt }
-      }
-      
-      const injected = `${soul}\n\n## 本线验收标准\n${acceptance.join('\n')}\n\n${prompt}`
-      return { prompt: injected }
-    } catch (err) {
-      console.error('agent.prompt.before error:', err)
-      return { prompt }
-    }
+async function ledgerStatus() {
+  try {
+    const port = (await readFile(join(LEDGER_DIR, 'port'), 'utf-8')).trim()
+    const token = (await readFile(join(LEDGER_DIR, 'token'), 'utf-8')).trim()
+    const res = await fetch(`http://127.0.0.1:${port}/health`, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(1500),
+    })
+    return { running: res.ok, port }
+  } catch {
+    return { running: false }
+  }
+}
+
+async function startLedgerProcess() {
+  const status = await ledgerStatus()
+  if (status.running) return { ...status, alreadyRunning: true }
+
+  const serverPath = new URL('../../ledger/src/server.js', import.meta.url).pathname
+  const child = spawn(process.execPath, [serverPath], {
+    detached: true,
+    stdio: 'ignore',
+    env: { ...process.env },
   })
-  
-  // agent.tool.after: 旁路记证据（仅记工具名，不记参数）
-  orca.hooks.on('agent.tool.after', async ({ workspaceId, toolName, result }) => {
-    try {
-      const lineId = await orca.storage.get(`workspace:${workspaceId}`)
-      if (!lineId) return
-      
-      // 记录到 storage（临时，真正的证据由 worker 通过 MCP 主动交）
-      const existing = await orca.storage.get(`line:${lineId}:tools`) || []
-      await orca.storage.set(`line:${lineId}:tools`, [
-        ...existing,
-        { tool: toolName, timestamp: Date.now() },
-      ])
-    } catch (err) {
-      console.error('agent.tool.after error:', err)
-    }
-  })
-  
-  // agent.status.changed: 检测 needs-owner
-  orca.events.on('agent.status.changed', async ({ agentId, status }) => {
-    try {
-      if (status !== 'stopped') return
-      
-      // 检查是否有 needsOwnerAttention 的线
-      const topics = await orca.storage.get('topics') || []
-      for (const topicId of topics) {
-        const { lines } = await ledger.getTopic(topicId)
-        const needsAttention = lines.some(l => 
-          l.rejectCount >= 2 || l.overrideCount >= 2
-        )
-        
-        if (needsAttention) {
-          await orca.notifications.show({
-            title: 'Maestro',
-            message: `话题 ${topicId} 需要你的决定`,
-          })
-          
-          // 更新 statusBar
-          await orca.statusBar.update('needs-you', {
-            text: `⚠️ ${lines.filter(l => l.rejectCount >= 2 || l.overrideCount >= 2).length}`,
-          })
-        }
-      }
-    } catch (err) {
-      console.error('agent.status.changed error:', err)
-    }
-  })
-  
-  // 命令：新建话题
-  orca.commands.register('maestro.topic', async () => {
-    const topicId = `topic-${Date.now()}`
-    const goal = await orca.prompt('目标（一句话）')
-    if (!goal) return
-    
-    const boundaries = await orca.prompt('边界（不能动什么）', { required: false })
-    const acceptanceText = await orca.prompt('验收标准（每行一条）')
-    if (!acceptanceText) return
-    
-    const acceptance = acceptanceText.split('\n').filter(line => line.trim())
-    
-    await ledger.createTopic({
-      id: topicId,
-      goal,
-      boundaries: boundaries || '',
+  child.unref()
+
+  for (let i = 0; i < 20; i++) {
+    await new Promise((r) => setTimeout(r, 300))
+    const check = await ledgerStatus()
+    if (check.running) return check
+  }
+  throw new Error('启动超时（3 秒内未就绪）')
+}
+
+// ============================================================
+// 派活：workspace.create + 写标记文件（agent.launch 不能注入 env）
+// ============================================================
+
+async function dispatchLine(orca, { projectId, topicId, lineId, workerId, role, spec, acceptance, agent }) {
+  const l = await ledger()
+
+  // 1. 台账建线 → 拿 per-dispatch token
+  const created = await l.call(`/topic/${topicId}/line`, {
+    method: 'POST',
+    body: JSON.stringify({
+      id: lineId,
+      topicId,
+      workerId,
+      role,
+      spec,
       acceptance,
-      status: 'running',
-      createdAt: Date.now(),
-    })
-    
-    // 记录到 storage
-    const topics = await orca.storage.get('topics') || []
-    await orca.storage.set('topics', [...topics, topicId])
-    
-    await orca.notifications.show({
-      title: 'Maestro',
-      message: `话题 ${topicId} 已创建`,
-    })
+      status: 'draft',
+    }),
   })
 
-  // 命令：注册 worker
-  orca.commands.register('maestro.registerWorker', async () => {
-    const botId = await orca.prompt('Worker Bot ID（如 worker-fe）')
-    if (!botId) return
-    
-    const role = await orca.prompt('角色（如 frontend-dev）')
-    if (!role) return
-    
-    const description = await orca.prompt('描述（可选）', { required: false })
-    
-    try {
-      await ledger.fetch('/worker', {
-        method: 'POST',
-        body: JSON.stringify({
-          botId,
-          role,
-          description: description || '',
-        }),
-      })
-      
-      await orca.notifications.show({
-        title: 'Maestro',
-        message: `Worker ${botId} 已注册`,
-      })
-    } catch (err) {
-      await orca.notifications.show({
-        title: 'Maestro 错误',
-        message: err.message,
-        type: 'error',
-      })
-    }
-  })
-  
-  // 命令：派活
-  orca.commands.register('maestro.startLine', async () => {
-    try {
-      // 1. 获取话题 ID
-      const topicId = await orca.prompt('话题 ID')
-      if (!topicId) return
-      
-      const lineId = await orca.prompt('线 ID（如 line-ui）')
-      if (!lineId) return
-      
-      // 2. 获取 worker 清单
-      const { workers } = await ledger.fetch('/workers')
-      
-      if (workers.length === 0) {
-        await orca.notifications.show({
-          title: 'Maestro',
-          message: '没有注册的 worker，请先注册',
-          type: 'warning',
-        })
-        return
-      }
-      
-      // 3. 让用户选择 worker
-      const workerChoices = workers.map(w => `${w.botId} (${w.role})`)
-      const selectedIndex = await orca.select('选择 Worker', workerChoices)
-      if (selectedIndex === undefined) return
-      
-      const selectedWorker = workers[selectedIndex]
-      
-      // 4. 获取任务说明和验收标准
-      const spec = await orca.prompt('任务说明')
-      if (!spec) return
-      
-      const acceptanceText = await orca.prompt('验收标准（每行一条）')
-      if (!acceptanceText) return
-      
-      const acceptance = acceptanceText.split('\n').filter(line => line.trim())
-      
-      // 5. 调 ledger API 创建线，拿 lineToken
-      const { lineId: createdLineId, token: lineToken } = await ledger.startLine(topicId, {
-        id: lineId,
-        topicId,
-        workerId: selectedWorker.botId,  // 指定 worker
-        role: selectedWorker.role,
-        spec,
-        acceptance,
-        status: 'draft',
-      })
-      
-      // 6. 创建 worktree
-      const workspace = await orca.workspace.create({
-        name: `${topicId}/${lineId}`,
-        isolation: 'worktree',
-      })
-      
-      // 7. 存储映射
-      await orca.storage.set(`workspace:${workspace.id}`, lineId)
-      await orca.storage.set(`line:${lineId}:role`, selectedWorker.role)
-      await orca.storage.set(`line:${lineId}:acceptance`, acceptance)
-      await orca.storage.set(`line:${lineId}:topicId`, topicId)
-      await orca.storage.set(`line:${lineId}:token`, lineToken)
-      await orca.storage.set(`line:${lineId}:workerId`, selectedWorker.botId)
-      
-      // 8. 启动 worker
-      await orca.agent.launch({
-        workspaceId: workspace.id,
-        botId: selectedWorker.botId,  // 指定 bot
-        env: {
-          LEDGER_LINE_TOKEN: lineToken,
-          LEDGER_TOPIC_ID: topicId,
-          LEDGER_LINE_ID: lineId,
-          LEDGER_ROLE: selectedWorker.role,
-          LEDGER_ACCEPTANCE: JSON.stringify(acceptance),
-        },
-        task: spec,
-      })
-      
-      await orca.notifications.show({
-        title: 'Maestro',
-        message: `已派活给 ${selectedWorker.botId}`,
-      })
-    } catch (err) {
-      await orca.notifications.show({
-        title: 'Maestro 错误',
-        message: err.message,
-        type: 'error',
-      })
-    }
-  })
-  
-  // 命令：下判决
-  orca.commands.register('maestro.verdict', async () => {
-    const topicId = await orca.prompt('话题 ID')
-    if (!topicId) return
-    
-    const lineId = await orca.prompt('线 ID')
-    if (!lineId) return
-    
-    const verdict = await orca.select('判决', ['通过', '打回'])
-    if (!verdict) return
-    
-    const reason = await orca.prompt('理由')
-    if (!reason) return
-    
-    try {
-      if (verdict === '打回') {
-        const { rejectCount, needsOwnerAttention } = await ledger.reject(topicId, lineId, reason)
-        
-        let message = `已打回 ${lineId}（第 ${rejectCount} 次）`
-        if (needsOwnerAttention) {
-          message += ' - 需要你的决定'
-        }
-        
-        await orca.notifications.show({
-          title: 'Maestro',
-          message,
-        })
-      } else {
-        // 通过
-        const watcherVerdict = await orca.select('Verifier 判定', ['pass', 'fail'])
-        if (!watcherVerdict) return
-        
-        const { allAccepted } = await ledger.accept(topicId, lineId, {
-          reason,
-          watcherVerdict,
-        })
-        
-        let message = `已验收通过 ${lineId}`
-        if (allAccepted) {
-          message += ' - 话题完成！'
-        }
-        
-        await orca.notifications.show({
-          title: 'Maestro',
-          message,
-        })
-      }
-    } catch (err) {
-      await orca.notifications.show({
-        title: 'Maestro 错误',
-        message: err.message,
-        type: 'error',
-      })
-    }
-  })
-  
-  // 注册 ledger 控制命令
-  await registerLedgerCommands(orca)
+  // 2. 建 worktree 并拉起 agent（prompt 里告知 lineId）
+  const prompt = [
+    `## 任务（line: ${lineId}）`,
+    spec,
+    '',
+    '## 验收标准（逐条必须可验证）',
+    ...acceptance.map((a, i) => `${i + 1}. ${a}`),
+    '',
+    '## 回报纪律',
+    `完成或卡住后，必须调用 MCP 工具 \`maestro_report\`（lineId="${lineId}"）。`,
+    '不回报即视为未完成，这条线会一直停在 running。',
+    'summary 不能为空，evidence 用绝对路径，commands 写你实际跑过的命令。',
+  ].join('\n')
 
-  // 面板通过 orca.pluginRequest 调用这些 handler
-  orca.panels.handle('ledger.status', async () => {
-    return await checkLedgerStatus()
+  const ws = await orca.host.call('workspace.create', {
+    projectId,
+    name: `${topicId}/${lineId}`,
+    agent,
+    prompt,
   })
 
-  orca.panels.handle('ledger.start', async () => {
-    const status = await checkLedgerStatus()
-    if (status.running) return { ok: true, port: status.port, alreadyRunning: true }
+  // 3. 找到 worktree 路径，写入标记文件供 MCP server 认领身份
+  const list = await orca.host.call('workspace.list', {})
+  const row = list.workspaces.find((w) => w.id === ws.workspaceId)
 
-    const { spawn } = await import('node:child_process')
-    const cliPath = new URL('../../ledger/src/server.js', import.meta.url).pathname
-    const child = spawn('node', [cliPath], {
-      detached: true,
-      stdio: 'ignore',
-      env: { ...process.env },
-    })
-    child.unref()
+  if (row?.path) {
+    const markerDir = join(row.path, '.orca-maestro')
+    await mkdir(markerDir, { recursive: true })
+    // MCP server 随 worktree 落地：manifest 里用相对路径 .orca-maestro/mcp-server.js
+    // （Orca 对 mcpServers 参数不做变量展开，所以不能引用插件目录）
+    const src = new URL('./mcp-server.js', import.meta.url).pathname
+    await copyFile(src, join(markerDir, 'mcp-server.js'))
+    await writeFile(
+      join(markerDir, 'line.json'),
+      JSON.stringify({ topicId, lineId, lineToken: created.token, role, acceptance }, null, 2),
+      { mode: 0o600 }
+    )
+    await writeFile(join(markerDir, '.gitignore'), '*\n').catch(() => {})
+  }
 
-    for (let i = 0; i < 10; i++) {
-      await new Promise(resolve => setTimeout(resolve, 500))
-      const check = await checkLedgerStatus()
-      if (check.running) return { ok: true, port: check.port }
-    }
-    throw new Error('启动超时')
-  })
+  // 4. 台账补 dispatch 信息
+  await l.call(`/topic/${topicId}/line/${lineId}/dispatch`, {
+    method: 'POST',
+    body: JSON.stringify({
+      workspaceId: ws.workspaceId,
+      terminalId: ws.terminalId ?? null,
+      path: row?.path ?? null,
+    }),
+  }).catch(() => {}) // 老版本 ledger 无此端点时忽略
 
+  return { workspaceId: ws.workspaceId, terminalId: ws.terminalId, lineId, path: row?.path }
+}
+
+// ============================================================
+// activate
+// ============================================================
+
+export default async function activate(orca) {
+  orca.log('maestro worker activated')
+
+  // ---------- 面板请求入口 ----------
+
+  // Ledger 状态
+  orca.panels.handle('ledger.status', async () => ledgerStatus())
+
+  // Ledger 启动
+  orca.panels.handle('ledger.start', async () => startLedgerProcess())
+
+  // Ledger 停止
   orca.panels.handle('ledger.stop', async () => {
-    const status = await checkLedgerStatus()
+    const status = await ledgerStatus()
     if (!status.running) return { ok: true, alreadyStopped: true }
-
-    const token = await readFile(join(LEDGER_DIR, 'token'), 'utf-8')
+    const token = (await readFile(join(LEDGER_DIR, 'token'), 'utf-8')).trim()
     await fetch(`http://127.0.0.1:${status.port}/shutdown`, {
       method: 'POST',
-      headers: { 'Authorization': `Bearer ${token}` },
-    })
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(3000),
+    }).catch(() => {})
     return { ok: true }
   })
 
-  console.log('Maestro worker ready.')
-}
+  // 项目列表（派活要用 projectId）
+  orca.panels.handle('projects.list', async () => {
+    const res = await orca.host.call('project.list', {})
+    return { projects: res.projects.filter((p) => p.kind === 'git') }
+  })
 
-// ==========================================
-// Ledger 守护进程控制
-// ==========================================
+  // Worker 清单
+  orca.panels.handle('workers.list', async () => {
+    const l = await ledger()
+    return await l.call('/workers')
+  })
 
-async function checkLedgerStatus() {
-  try {
-    const port = await readFile(join(LEDGER_DIR, 'port'), 'utf-8')
-    const token = await readFile(join(LEDGER_DIR, 'token'), 'utf-8')
-    const res = await fetch(`http://127.0.0.1:${port}/health`, {
-      headers: { 'Authorization': `Bearer ${token}` },
-      signal: AbortSignal.timeout(2000),
+  orca.panels.handle('workers.add', async ({ botId, role, description }) => {
+    const l = await ledger()
+    return await l.call('/worker', {
+      method: 'POST',
+      body: JSON.stringify({ botId, role, description: description || '' }),
     })
-    return { running: res.ok, port }
-  } catch (err) {
-    return { running: false, error: err.message }
-  }
-}
+  })
 
-export async function registerLedgerCommands(orca) {
-  // 启动 ledger
-  orca.commands.register('maestro.startLedger', async () => {
-    const status = await checkLedgerStatus()
-    if (status.running) {
-      await orca.notifications.show({
-        title: 'Maestro',
-        message: `Ledger 已在运行 (端口 ${status.port})`,
-      })
-      return
+  orca.panels.handle('workers.remove', async ({ botId }) => {
+    const l = await ledger()
+    return await l.call(`/worker/${encodeURIComponent(botId)}`, { method: 'DELETE' })
+  })
+
+  // 话题
+  orca.panels.handle('topics.list', async () => {
+    const l = await ledger()
+    const { topicIds } = await l.call('/topics')
+    const rows = []
+    for (const id of topicIds) {
+      try {
+        rows.push(await l.call(`/topic/${id}`))
+      } catch {}
     }
-    
+    return { topics: rows }
+  })
+
+  orca.panels.handle('topics.create', async ({ goal, boundaries, acceptance }) => {
+    const l = await ledger()
+    const topicId = `topic-${Date.now()}`
+    await l.call('/topic', {
+      method: 'POST',
+      body: JSON.stringify({
+        id: topicId,
+        goal,
+        boundaries: boundaries || '',
+        acceptance: acceptance.filter(Boolean),
+        status: 'running',
+        createdAt: Date.now(),
+      }),
+    })
+    return { topicId }
+  })
+
+  // 派活
+  orca.panels.handle('line.dispatch', async (input) => {
     try {
-      const { spawn } = await import('node:child_process')
-      const cliPath = new URL('../../ledger/src/server.js', import.meta.url).pathname
-      
-      const child = spawn('node', [cliPath], {
-        detached: true,
-        stdio: 'ignore',
-        env: { ...process.env },
+      const result = await dispatchLine(orca, input)
+      await orca.host.call('notifications.show', {
+        title: 'Maestro',
+        body: `已派活 ${input.lineId} → ${input.workerId}`,
       })
-      child.unref()
-      
-      // 等待启动
-      for (let i = 0; i < 10; i++) {
-        await new Promise(resolve => setTimeout(resolve, 500))
-        const check = await checkLedgerStatus()
-        if (check.running) {
-          await orca.notifications.show({
-            title: 'Maestro',
-            message: `✓ Ledger 已启动 (端口 ${check.port})`,
-          })
-          return
-        }
-      }
-      
-      throw new Error('启动超时')
+      return { ok: true, ...result }
     } catch (err) {
-      await orca.notifications.show({
-        title: 'Maestro 错误',
-        message: `启动失败: ${err.message}`,
-        type: 'error',
-      })
+      orca.log(`dispatch failed: ${err.message}`)
+      throw Object.assign(new Error(err.message), { code: 'action_failed' })
     }
   })
-  
-  // 停止 ledger
-  orca.commands.register('maestro.stopLedger', async () => {
-    const status = await checkLedgerStatus()
-    if (!status.running) {
-      await orca.notifications.show({
-        title: 'Maestro',
-        message: 'Ledger 未运行',
-      })
-      return
-    }
-    
-    try {
-      const port = status.port
-      const token = await readFile(join(LEDGER_DIR, 'token'), 'utf-8')
-      await fetch(`http://127.0.0.1:${port}/shutdown`, {
+
+  // 判决
+  orca.panels.handle('line.verdict', async ({ topicId, lineId, verdict, reason, watcherVerdict }) => {
+    const l = await ledger()
+    if (verdict === 'reject') {
+      const res = await l.call(`/topic/${topicId}/line/${lineId}/reject`, {
         method: 'POST',
-        headers: { 'Authorization': `Bearer ${token}` },
+        body: JSON.stringify({ reason }),
       })
-      
-      await orca.notifications.show({
-        title: 'Maestro',
-        message: '✓ Ledger 已停止',
-      })
+      if (res.needsOwnerAttention) {
+        await orca.host.call('notifications.show', {
+          title: 'Maestro',
+          body: `${lineId} 已打回 ${res.rejectCount} 次，需要你决定`,
+        })
+      }
+      return { ok: true, ...res }
+    }
+    const res = await l.call(`/topic/${topicId}/line/${lineId}/accept`, {
+      method: 'POST',
+      body: JSON.stringify({
+        reason,
+        watcherVerdict: watcherVerdict || 'pass',
+      }),
+    })
+    return { ok: true, ...res }
+  })
+
+  // ---------- 事件：needs-owner 提示 ----------
+
+  orca.events.on('agent.status.changed', async (e) => {
+    if (e.state !== 'done' && e.state !== 'blocked' && e.state !== 'waiting') return
+    try {
+      const l = await ledger()
+      const { topicIds } = await l.call('/topics')
+      let count = 0
+      for (const id of topicIds) {
+        const { lines } = await l.call(`/topic/${id}`)
+        count += lines.filter((x) => x.rejectCount >= 2 || x.overrideCount >= 2).length
+      }
+      if (count > 0) {
+        await orca.host.call('statusBar.update', {
+          id: 'needs-you',
+          text: `Maestro ${count}`,
+          tone: 'warning',
+        })
+      }
     } catch (err) {
-      await orca.notifications.show({
-        title: 'Maestro 错误',
-        message: `停止失败: ${err.message}`,
-        type: 'error',
-      })
+      orca.log(`status check failed: ${err.message}`)
     }
   })
-  
-  // 查询状态
+
+  // ---------- 命令（无输入框，仅做启停/状态） ----------
+
+  orca.commands.register('maestro.startLedger', async () => {
+    const res = await startLedgerProcess()
+    return res.alreadyRunning ? `Ledger 已在运行（端口 ${res.port}）` : `Ledger 已启动（端口 ${res.port}）`
+  })
+
+  orca.commands.register('maestro.stopLedger', async () => {
+    const status = await ledgerStatus()
+    if (!status.running) return 'Ledger 未运行'
+    const token = (await readFile(join(LEDGER_DIR, 'token'), 'utf-8')).trim()
+    await fetch(`http://127.0.0.1:${status.port}/shutdown`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    }).catch(() => {})
+    return 'Ledger 已停止'
+  })
+
   orca.commands.register('maestro.ledgerStatus', async () => {
-    const status = await checkLedgerStatus()
-    await orca.notifications.show({
-      title: 'Maestro',
-      message: status.running
-        ? `✓ Ledger 运行中 (端口 ${status.port})`
-        : `✗ Ledger 未运行`,
-    })
+    const s = await ledgerStatus()
+    return s.running ? `Ledger 运行中（端口 ${s.port}）` : 'Ledger 未运行'
   })
 }

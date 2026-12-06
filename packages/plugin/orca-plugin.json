@@ -3,7 +3,7 @@
   "id": "maestro",
   "name": "Maestro",
   "version": "0.1.0",
-  "description": "Master/Worker 编排治理层：接活、拆线、派活、验收、打回、升级",
+  "description": "Master/Worker 编排治理层：派活、验收、打回、升级",
   "engines": {
     "orca": ">=1.4.291"
   },
@@ -11,16 +11,30 @@
   "pluginApi": 1,
   "main": "src/worker.js",
   "capabilities": [
-    { "kind": "workspace:read" },
-    { "kind": "workspace:write" },
-    { "kind": "workspace:create" },
-    { "kind": "agent:read" },
-    { "kind": "agent:launch" },
-    { "kind": "terminal:send" },
-    { "kind": "terminal:read" },
-    { "kind": "storage:own" },
-    { "kind": "settings:own" },
-    { "kind": "notifications:show" }
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
+    },
+    {
+      "kind": "workspace:create"
+    },
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "agent:launch"
+    },
+    {
+      "kind": "terminal:send"
+    },
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "notifications:show"
+    }
   ],
   "contributes": {
     "panels": [
@@ -28,53 +42,22 @@
         "id": "board",
         "title": "Maestro",
         "icon": "layers",
-        "entry": "src/panel.jsx",
-        "ui": "components"
+        "entry": "src/panel.html",
+        "ui": "html"
       }
     ],
     "commands": [
       {
-        "id": "maestro.topic",
-        "title": "新建话题",
-        "when": "global"
-      },
-      {
-        "id": "maestro.registerWorker",
-        "title": "注册 Worker",
-        "when": "global"
-      },
-      {
-        "id": "maestro.startLine",
-        "title": "派活",
-        "when": "global"
-      },
-      {
-        "id": "maestro.verdict",
-        "title": "下判决",
-        "when": "global"
-      },
-      {
         "id": "maestro.startLedger",
-        "title": "启动 Ledger",
-        "when": "global"
+        "title": "Maestro: 启动 Ledger"
       },
       {
         "id": "maestro.stopLedger",
-        "title": "停止 Ledger",
-        "when": "global"
+        "title": "Maestro: 停止 Ledger"
       },
       {
         "id": "maestro.ledgerStatus",
-        "title": "Ledger 状态",
-        "when": "global"
-      }
-    ],
-    "hooks": [
-      {
-        "event": "agent.prompt.before"
-      },
-      {
-        "event": "agent.tool.after"
+        "title": "Maestro: Ledger 状态"
       }
     ],
     "events": [
@@ -86,21 +69,16 @@
       {
         "name": "maestro",
         "command": "node",
-        "args": ["${pluginDir}/src/mcp-server.js"]
+        "args": [
+          ".orca-maestro/mcp-server.js"
+        ]
       }
     ],
     "statusBarItems": [
       {
         "id": "needs-you",
-        "command": "maestro.topic"
-      }
-    ],
-    "settings": [
-      {
-        "id": "roles",
-        "title": "角色注册表",
-        "type": "object",
-        "default": {}
+        "text": "Maestro",
+        "command": "maestro.ledgerStatus"
       }
     ]
   }

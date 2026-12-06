@@ -1,249 +1,227 @@
 #!/usr/bin/env node
-import { readFile } from 'node:fs/promises'
-import { join, homedir } from 'node:path'
-import { z } from 'zod'
+// maestro MCP server（stdio，无依赖）
+// 身份来源：从 cwd 向上找 .orca-maestro/line.json（插件派活时写入）
+// 环境变量 LEDGER_LINE_TOKEN / LEDGER_LINE_ID 可覆盖，便于手动测试
+
+import { readFile, access } from 'node:fs/promises'
+import { join, dirname } from 'node:path'
+import { homedir } from 'node:os'
 
 const LEDGER_DIR = join(homedir(), '.orca-ledger')
+const MARKER = join('.orca-maestro', 'line.json')
 
-// MCP server for stdio
-const server = {
-  tools: [
-    {
-      name: 'maestro_get_context',
-      description: '获取本线的 lineId、验收标准和角色',
-      inputSchema: {
-        type: 'object',
-        properties: {},
-      },
-    },
-    {
-      name: 'maestro_evidence',
-      description: '登记证据文件',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          lineId: { type: 'string' },
-          kind: { type: 'string' },
-          path: { type: 'string' },
-        },
-        required: ['lineId', 'kind', 'path'],
-      },
-    },
-    {
-      name: 'maestro_report',
-      description: 'Worker 回报结果（必须填写 summary）',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          lineId: { type: 'string' },
-          outcome: { type: 'string', enum: ['ok', 'failed'] },
-          summary: { type: 'string', minLength: 1 },
-          evidence: { type: 'array', items: { type: 'string' }, default: [] },
-          commands: { type: 'array', items: { type: 'string' } },
-        },
-        required: ['lineId', 'outcome', 'summary'],
-      },
-    },
-    {
-      name: 'maestro_ask',
-      description: '向 Master 提问（挂起本线，等待回复）',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          lineId: { type: 'string' },
-          question: { type: 'string', minLength: 1 },
-          options: { type: 'array', items: { type: 'string' } },
-          recommendation: { type: 'string' },
-        },
-        required: ['lineId', 'question'],
-      },
-    },
-    {
-      name: 'maestro_delegate',
-      description: '委派子任务给其他 worker',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          lineId: { type: 'string' },
-          targetWorker: { type: 'string' },  // worker-be / worker-reviewer
-          subTask: { type: 'string', minLength: 1 },
-          acceptance: { type: 'array', items: { type: 'string' } },
-        },
-        required: ['lineId', 'targetWorker', 'subTask'],
-      },
-    },
-  ],
-}
+let cached = null
 
-async function getLedgerClient() {
-  const port = await readFile(join(LEDGER_DIR, 'port'), 'utf-8')
-  const lineToken = process.env.LEDGER_LINE_TOKEN
-  
-  if (!lineToken) {
-    throw new Error('LEDGER_LINE_TOKEN not set')
-  }
-  
-  return {
-    baseURL: `http://127.0.0.1:${port}`,
-    headers: {
-      'Authorization': `Bearer ${lineToken}`,
-      'Content-Type': 'application/json',
-    },
-    
-    async fetch(path, options = {}) {
-      const res = await fetch(`${this.baseURL}${path}`, {
-        ...options,
-        headers: { ...this.headers, ...options.headers },
-      })
-      if (!res.ok) {
-        const text = await res.text()
-        throw new Error(`Ledger API error: ${res.status} ${text}`)
-      }
-      return await res.json()
-    },
-  }
-}
-
-// 处理工具调用
-async function handleToolCall(name, args) {
-  const ledger = await getLedgerClient()
-  
-  switch (name) {
-    case 'maestro_get_context': {
-      // 从环境变量读取 lineId（插件注入）
-      const lineId = process.env.LEDGER_LINE_ID
-      const topicId = process.env.LEDGER_TOPIC_ID
-      const role = process.env.LEDGER_ROLE
-      const acceptance = JSON.parse(process.env.LEDGER_ACCEPTANCE || '[]')
-      
-      return {
-        content: [{
-          type: 'text',
-          text: JSON.stringify({ lineId, topicId, role, acceptance }),
-        }],
-      }
-    }
-    
-    case 'maestro_evidence': {
-      const { lineId, kind, path } = args
-      // 记录到 ledger（TODO: 新增 evidence 端点）
-      return {
-        content: [{
-          type: 'text',
-          text: JSON.stringify({ ok: true, message: 'Evidence logged' }),
-        }],
-      }
-    }
-    
-    case 'maestro_report': {
-      const { lineId, outcome, summary, evidence, commands } = args
-      const topicId = process.env.LEDGER_TOPIC_ID
-      
-      await ledger.fetch(`/topic/${topicId}/line/${lineId}/report`, {
-        method: 'POST',
-        body: JSON.stringify({ outcome, summary, evidence, commands }),
-      })
-      
-      return {
-        content: [{
-          type: 'text',
-          text: JSON.stringify({ ok: true, message: 'Reported successfully' }),
-        }],
-      }
-    }
-    
-    case 'maestro_ask': {
-      const { lineId, question, options, recommendation } = args
-      // TODO: 通知 Master（通过 ledger API 或 storage）
-      return {
-        content: [{
-          type: 'text',
-          text: JSON.stringify({ ok: true, message: 'Question sent to Master' }),
-        }],
-      }
-    }
-    
-    case 'maestro_delegate': {
-      const { lineId, targetWorker, subTask, acceptance } = args
-      const topicId = process.env.LEDGER_TOPIC_ID
-      
-      // 生成子线 ID
-      const subLineId = `${lineId}-${Date.now()}`
-      
-      // TODO: 调用 ledger API 创建子线并派活给 targetWorker
-      // 这里只记录委派意图，由 Master 在看板上处理
-      return {
-        content: [{
-          type: 'text',
-          text: JSON.stringify({ 
-            ok: true, 
-            message: `Delegation request sent to Master`,
-            subLineId,
-            targetWorker,
-          }),
-        }],
-      }
-    }
-    
-    default:
-      throw new Error(`Unknown tool: ${name}`)
-  }
-}
-
-// stdio MCP protocol
-async function main() {
-  const readline = await import('node:readline')
-  const rl = readline.createInterface({
-    input: process.stdin,
-    output: process.stdout,
-    terminal: false,
-  })
-  
-  for await (const line of rl) {
+async function findMarker(startDir) {
+  let dir = startDir
+  for (let i = 0; i < 12; i++) {
+    const p = join(dir, MARKER)
     try {
-      const request = JSON.parse(line)
-      
-      if (request.method === 'tools/list') {
-        const response = {
-          jsonrpc: '2.0',
-          id: request.id,
-          result: { tools: server.tools },
-        }
-        console.log(JSON.stringify(response))
-      } else if (request.method === 'tools/call') {
-        const { name, arguments: args } = request.params
-        const result = await handleToolCall(name, args)
-        
-        const response = {
-          jsonrpc: '2.0',
-          id: request.id,
-          result,
-        }
-        console.log(JSON.stringify(response))
-      } else {
-        const response = {
-          jsonrpc: '2.0',
-          id: request.id,
-          error: { code: -32601, message: 'Method not found' },
-        }
-        console.log(JSON.stringify(response))
-      }
-    } catch (err) {
-      const response = {
-        jsonrpc: '2.0',
-        id: null,
-        error: { code: -32603, message: err.message },
-      }
-      console.log(JSON.stringify(response))
+      await access(p)
+      return JSON.parse(await readFile(p, 'utf-8'))
+    } catch {}
+    const parent = dirname(dir)
+    if (parent === dir) break
+    dir = parent
+  }
+  return null
+}
+
+async function context() {
+  if (cached) return cached
+  if (process.env.LEDGER_LINE_TOKEN && process.env.LEDGER_LINE_ID) {
+    cached = {
+      lineId: process.env.LEDGER_LINE_ID,
+      topicId: process.env.LEDGER_TOPIC_ID,
+      lineToken: process.env.LEDGER_LINE_TOKEN,
+      role: process.env.LEDGER_ROLE || 'worker',
+      acceptance: JSON.parse(process.env.LEDGER_ACCEPTANCE || '[]'),
     }
+    return cached
+  }
+  const marker = await findMarker(process.cwd())
+  if (!marker) throw new Error('找不到 .orca-maestro/line.json：这不是一个 maestro 派活的 workspace')
+  cached = marker
+  return cached
+}
+
+async function ledgerPost(path, body, token) {
+  const port = (await readFile(join(LEDGER_DIR, 'port'), 'utf-8')).trim()
+  const res = await fetch(`http://127.0.0.1:${port}${path}`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(15000),
+  })
+  const text = await res.text()
+  if (!res.ok) throw new Error(`ledger ${res.status}: ${text.slice(0, 300)}`)
+  return text ? JSON.parse(text) : {}
+}
+
+const TOOLS = [
+  {
+    name: 'maestro_context',
+    description: '查看本线的 lineId、角色和验收标准。开工前先调用。',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'maestro_report',
+    description: '回报本线结果。summary 不能为空；evidence 用绝对路径；commands 写实际跑过的命令。不调用会被视为未完成。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        outcome: { type: 'string', enum: ['ok', 'failed'] },
+        summary: { type: 'string', minLength: 1 },
+        evidence: { type: 'array', items: { type: 'string' } },
+        commands: { type: 'array', items: { type: 'string' } },
+      },
+      required: ['outcome', 'summary'],
+    },
+  },
+  {
+    name: 'maestro_ask',
+    description: '向 Master 提一个问题，然后结束本轮等回复。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        question: { type: 'string', minLength: 1 },
+        options: { type: 'array', items: { type: 'string' } },
+        recommendation: { type: 'string' },
+      },
+      required: ['question'],
+    },
+  },
+  {
+    name: 'maestro_delegate',
+    description: '把一条子任务挂到当前话题下，等 Master 决定派给谁。返回子线 id。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        role: { type: 'string' },
+        spec: { type: 'string', minLength: 1 },
+        acceptance: { type: 'array', items: { type: 'string' } },
+      },
+      required: ['role', 'spec'],
+    },
+  },
+]
+
+async function callTool(name, args = {}) {
+  const ctx = await context()
+
+  switch (name) {
+    case 'maestro_context':
+      return {
+        lineId: ctx.lineId,
+        topicId: ctx.topicId,
+        role: ctx.role,
+        acceptance: ctx.acceptance,
+      }
+
+    case 'maestro_report': {
+      if (!args.summary || !args.summary.trim()) throw new Error('summary 不能为空')
+      await ledgerPost(
+        `/topic/${ctx.topicId}/line/${ctx.lineId}/report`,
+        {
+          outcome: args.outcome,
+          summary: args.summary,
+          evidence: args.evidence || [],
+          commands: args.commands || [],
+        },
+        ctx.lineToken
+      )
+      return { ok: true, lineId: ctx.lineId, message: '已回报给 Master' }
+    }
+
+    case 'maestro_ask': {
+      await ledgerPost(
+        `/topic/${ctx.topicId}/line/${ctx.lineId}/ask`,
+        {
+          question: args.question,
+          options: args.options || [],
+          recommendation: args.recommendation || '',
+        },
+        ctx.lineToken
+      )
+      return { ok: true, message: '问题已提交，结束本轮等待 Master 回复' }
+    }
+
+    case 'maestro_delegate': {
+      const subLineId = `${ctx.lineId}-sub-${Date.now().toString(36)}`
+      await ledgerPost(
+        `/topic/${ctx.topicId}/line/${ctx.lineId}/delegate`,
+        {
+          subLineId,
+          role: args.role,
+          spec: args.spec,
+          acceptance: args.acceptance || [],
+        },
+        ctx.lineToken
+      )
+      return { ok: true, subLineId, message: '已在话题下登记子线，等待 Master 派活' }
+    }
+
+    default:
+      throw new Error(`未知工具：${name}`)
   }
 }
 
-main().catch(err => {
-  console.error(JSON.stringify({
-    jsonrpc: '2.0',
-    id: null,
-    error: { code: -32603, message: err.message },
-  }))
-  process.exit(1)
+// ---------------- stdio JSON-RPC ----------------
+
+function send(msg) {
+  process.stdout.write(JSON.stringify(msg) + '\n')
+}
+
+async function handle(msg) {
+  const { id, method, params } = msg
+
+  // 通知（无 id）不需要回应
+  if (id === undefined) return
+
+  try {
+    if (method === 'initialize') {
+      return send({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          protocolVersion: params?.protocolVersion || '2024-11-05',
+          capabilities: { tools: {} },
+          serverInfo: { name: 'maestro', version: '0.1.0' },
+        },
+      })
+    }
+    if (method === 'tools/list') {
+      return send({ jsonrpc: '2.0', id, result: { tools: TOOLS } })
+    }
+    if (method === 'tools/call') {
+      const { name, arguments: args } = params || {}
+      const result = await callTool(name, args)
+      return send({
+        jsonrpc: '2.0',
+        id,
+        result: { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] },
+      })
+    }
+    if (method === 'ping') {
+      return send({ jsonrpc: '2.0', id, result: {} })
+    }
+    return send({ jsonrpc: '2.0', id, error: { code: -32601, message: 'Method not found: ' + method } })
+  } catch (err) {
+    return send({ jsonrpc: '2.0', id, error: { code: -32603, message: err.message } })
+  }
+}
+
+let buffer = ''
+process.stdin.setEncoding('utf8')
+process.stdin.on('data', (chunk) => {
+  buffer += chunk
+  let idx
+  while ((idx = buffer.indexOf('\n')) >= 0) {
+    const line = buffer.slice(0, idx).trim()
+    buffer = buffer.slice(idx + 1)
+    if (!line) continue
+    try {
+      handle(JSON.parse(line)).catch(() => {})
+    } catch {}
+  }
 })

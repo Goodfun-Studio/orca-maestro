@@ -1,0 +1,294 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<style>
+  :root { color-scheme: light dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 12px;
+    font: 13px/1.5 var(--orca-font-sans, system-ui, -apple-system, sans-serif);
+    background: var(--orca-background, #fff);
+    color: var(--orca-foreground, #111);
+  }
+  section { margin-bottom: 16px; }
+  h2 { font-size: 11px; text-transform: uppercase; letter-spacing: .06em;
+       color: var(--orca-muted-foreground, #777); margin: 0 0 8px; font-weight: 600; }
+  .card { border: 1px solid var(--orca-border, #e5e5e5); border-radius: 8px;
+          background: var(--orca-card, #fff); padding: 10px; }
+  input, textarea, select {
+    width: 100%; padding: 6px 8px; margin: 0 0 6px;
+    border: 1px solid var(--orca-input, #ddd); border-radius: 6px;
+    background: var(--orca-background, #fff); color: inherit; font: inherit;
+  }
+  textarea { min-height: 54px; resize: vertical; }
+  button {
+    padding: 6px 12px; border-radius: 6px; border: 1px solid var(--orca-border, #ddd);
+    background: var(--orca-secondary, #f5f5f5); color: inherit; font: inherit; cursor: pointer;
+  }
+  button.primary { background: var(--orca-primary, #2563eb); border-color: transparent; color: #fff; }
+  button.danger { background: var(--orca-destructive, #dc2626); border-color: transparent; color: #fff; }
+  button:disabled { opacity: .5; cursor: default; }
+  .row { display: flex; gap: 6px; align-items: center; }
+  .row > * { flex: 1; }
+  .row > button { flex: 0 0 auto; }
+  .status { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; margin-right: 6px; }
+  .on { background: #22c55e; } .off { background: #ef4444; }
+  .muted { color: var(--orca-muted-foreground, #777); }
+  .pill { font-size: 11px; padding: 1px 6px; border-radius: 999px; margin-left: 6px; color: #fff; }
+  .line { border-top: 1px solid var(--orca-border, #eee); padding-top: 8px; margin-top: 8px; }
+  .err { color: var(--orca-destructive, #dc2626); font-size: 12px; margin-top: 6px; }
+  .ok { color: #16a34a; font-size: 12px; margin-top: 6px; }
+  ul { margin: 4px 0; padding-left: 18px; }
+  code { font-size: 11px; background: var(--orca-muted, #f3f4f6); padding: 1px 4px; border-radius: 3px; }
+</style>
+</head>
+<body>
+  <section>
+    <h2>Ledger</h2>
+    <div class="card status">
+      <div><span id="dot" class="dot off"></span><span id="ledgerText">检查中…</span></div>
+      <div class="row" style="flex:0 0 auto">
+        <button id="startBtn">启动</button>
+        <button id="stopBtn" class="danger">停止</button>
+      </div>
+    </div>
+    <div id="ledgerMsg"></div>
+  </section>
+
+  <section>
+    <h2>Worker 清单</h2>
+    <div class="card">
+      <div class="row">
+        <input id="wId" placeholder="bot id，如 worker-fe" />
+        <input id="wRole" placeholder="角色，如 frontend-dev" />
+        <button id="wAdd">注册</button>
+      </div>
+      <div id="wList" class="muted">加载中…</div>
+    </div>
+  </section>
+
+  <section>
+    <h2>新建话题</h2>
+    <div class="card">
+      <input id="tGoal" placeholder="目标（一句话）" />
+      <input id="tBounds" placeholder="边界（不要动什么，可空）" />
+      <textarea id="tAcc" placeholder="验收标准，每行一条（必须可验证）"></textarea>
+      <button id="tCreate" class="primary">创建话题</button>
+      <div id="tMsg"></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>派活</h2>
+    <div class="card">
+      <select id="dTopic"></select>
+      <input id="dLine" placeholder="线 ID，如 line-ui" />
+      <select id="dWorker"></select>
+      <select id="dProject"></select>
+      <input id="dAgent" placeholder="agent，如 claude / codex / pi" value="claude" />
+      <textarea id="dSpec" placeholder="任务说明"></textarea>
+      <textarea id="dAcc" placeholder="本线验收标准，每行一条"></textarea>
+      <button id="dGo" class="primary">派活</button>
+      <div id="dMsg"></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>话题</h2>
+    <div id="board" class="muted">无话题</div>
+  </section>
+
+<script>
+const $ = (id) => document.getElementById(id)
+const msg = (el, text, cls = 'err') => { el.className = cls; el.textContent = text }
+
+async function req(name, input) {
+  return await window.orca.plugin.request(name, input || {})
+}
+
+// ---------------- Ledger ----------------
+let lastRunning = null
+
+async function refreshLedger() {
+  try {
+    const s = await req('ledger.status')
+    $('dot').className = 'dot ' + (s.running ? 'on' : 'off')
+    $('ledgerText').textContent = s.running ? `运行中 · 127.0.0.1:${s.port}` : '未运行'
+    $('startBtn').disabled = !!s.running
+    $('stopBtn').disabled = !s.running
+
+    // 状态从关到开（或首次加载且已开）时，把依赖 ledger 的面板一起刷新
+    if (s.running && lastRunning !== true) {
+      lastRunning = true
+      refreshWorkers()
+      refreshProjects()
+      refreshBoard()
+    }
+    if (!s.running) lastRunning = false
+  } catch (e) {
+    $('dot').className = 'dot off'
+    $('ledgerText').textContent = '状态未知'
+    lastRunning = false
+  }
+}
+
+$('startBtn').onclick = async () => {
+  $('startBtn').disabled = true
+  msg($('ledgerMsg'), '启动中…', 'muted')
+  try {
+    const r = await req('ledger.start')
+    msg($('ledgerMsg'), r.alreadyRunning ? '已在运行' : `已启动，端口 ${r.port}`, 'ok')
+  } catch (e) {
+    msg($('ledgerMsg'), '启动失败：' + e.message)
+  }
+  await refreshLedger()
+}
+
+$('stopBtn').onclick = async () => {
+  try { await req('ledger.stop'); msg($('ledgerMsg'), '已停止', 'ok') }
+  catch (e) { msg($('ledgerMsg'), '停止失败：' + e.message) }
+  await refreshLedger()
+}
+
+// ---------------- Workers ----------------
+async function refreshWorkers() {
+  try {
+    const res = await req('workers.list')
+    const workers = res?.workers || []
+    $('wList').innerHTML = workers.length
+      ? workers.map((w) => `<div class="line"><code>${w.botId}</code> · ${w.role}
+          <button style="float:right;padding:1px 8px" onclick="rmWorker('${w.botId}')">删除</button></div>`).join('')
+      : '没有注册的 worker'
+    $('dWorker').innerHTML = workers.map((w) =>
+      `<option value="${w.botId}">${w.botId} (${w.role})</option>`).join('')
+  } catch (e) {
+    $('wList').textContent = '读取失败：' + e.message
+  }
+}
+
+window.rmWorker = async (botId) => {
+  await req('workers.remove', { botId })
+  refreshWorkers()
+}
+
+$('wAdd').onclick = async () => {
+  const botId = $('wId').value.trim(), role = $('wRole').value.trim()
+  if (!botId || !role) return
+  try {
+    await req('workers.add', { botId, role })
+    $('wId').value = ''; $('wRole').value = ''
+    refreshWorkers()
+  } catch (e) { alert('注册失败：' + e.message) }
+}
+
+// ---------------- Topic ----------------
+$('tCreate').onclick = async () => {
+  const goal = $('tGoal').value.trim()
+  const acceptance = $('tAcc').value.split('\n').map((s) => s.trim()).filter(Boolean)
+  if (!goal) return msg($('tMsg'), '目标不能为空')
+  if (!acceptance.length) return msg($('tMsg'), '验收标准不能为空')
+  try {
+    const r = await req('topics.create', { goal, boundaries: $('tBounds').value, acceptance })
+    msg($('tMsg'), '已创建 ' + r.topicId, 'ok')
+    $('tGoal').value = ''; $('tBounds').value = ''; $('tAcc').value = ''
+    refreshBoard()
+  } catch (e) { msg($('tMsg'), '创建失败：' + e.message) }
+}
+
+// ---------------- Dispatch ----------------
+$('dGo').onclick = async () => {
+  const topicId = $('dTopic').value
+  const lineId = $('dLine').value.trim()
+  const workerId = $('dWorker').value
+  const projectId = $('dProject').value
+  const spec = $('dSpec').value.trim()
+  const acceptance = $('dAcc').value.split('\n').map((s) => s.trim()).filter(Boolean)
+
+  if (!topicId) return msg($('dMsg'), '没有话题')
+  if (!lineId) return msg($('dMsg'), '线 ID 不能为空')
+  if (!spec) return msg($('dMsg'), '任务说明不能为空')
+  if (!acceptance.length) return msg($('dMsg'), '验收标准不能为空')
+
+  const role = ($('dWorker').selectedOptions[0]?.textContent.match(/\((.*)\)/) || [])[1] || 'worker'
+
+  $('dGo').disabled = true
+  msg($('dMsg'), '派活中…', 'muted')
+  try {
+    const r = await req('line.dispatch', {
+      projectId, topicId, lineId, workerId, role, spec, acceptance,
+      agent: $('dAgent').value.trim() || 'claude',
+    })
+    msg($('dMsg'), `已派活 → ${r.path || r.workspaceId}`, 'ok')
+    refreshBoard()
+  } catch (e) {
+    msg($('dMsg'), '派活失败：' + e.message)
+  }
+  $('dGo').disabled = false
+}
+
+// ---------------- Board ----------------
+window.verdict = async (topicId, lineId, kind) => {
+  const reason = prompt(kind === 'reject' ? '打回理由（必填）' : '验收理由（必填）')
+  if (!reason) return
+  try {
+    await req('line.verdict', { topicId, lineId, verdict: kind, reason })
+    refreshBoard()
+  } catch (e) { alert('失败：' + e.message) }
+}
+
+async function refreshBoard() {
+  try {
+    const res = await req('topics.list')
+    const topics = res?.topics || []
+    $('dTopic').innerHTML = topics.map((t) =>
+      `<option value="${t.topic.id}">${t.topic.goal}</option>`).join('')
+
+    if (!topics.length) { $('board').textContent = '无话题'; return }
+
+    $('board').innerHTML = topics.map(({ topic, lines }) => `
+      <div class="card" style="margin-bottom:10px">
+        <div style="font-weight:600">${topic.goal}
+          <span class="pill" style="background:${topic.status === 'done' ? '#22c55e' : '#f59e0b'}">${topic.status}</span>
+        </div>
+        <div class="muted" style="font-size:12px">话题 ${topic.id}</div>
+        <ul>${topic.acceptance.map((a) => `<li>${a}</li>`).join('')}</ul>
+        ${lines.map((l) => `
+          <div class="line">
+            <div><strong>${l.id}</strong>
+              ${l.workerId ? `<code>@${l.workerId}</code>` : ''}
+              <span class="pill" style="background:${l.status === 'accepted' ? '#22c55e' : l.status === 'rejected' ? '#ef4444' : '#64748b'}">${l.status}</span>
+              ${l.rejectCount ? `<span style="color:#ef4444"> 打回 ${l.rejectCount}</span>` : ''}
+            </div>
+            <div class="muted" style="font-size:12px">${l.spec}</div>
+            ${l.evidence?.length ? `<div class="muted" style="font-size:12px">证据 ${l.evidence.length} 项</div>` : ''}
+            <div class="row" style="margin-top:6px">
+              <button onclick="verdict('${topic.id}','${l.id}','accept')">通过</button>
+              <button class="danger" onclick="verdict('${topic.id}','${l.id}','reject')">打回</button>
+            </div>
+          </div>`).join('')}
+      </div>`).join('')
+  } catch (e) {
+    $('board').textContent = '读取话题失败：' + e.message
+  }
+}
+
+async function refreshProjects() {
+  try {
+    const res = await req('projects.list')
+    const projects = res?.projects || []
+    $('dProject').innerHTML = projects.length
+      ? projects.map((p) => `<option value="${p.id}">${p.name}</option>`).join('')
+      : '<option value="">没有 git 项目</option>'
+  } catch (e) {
+    $('dProject').innerHTML = '<option value="">加载项目失败</option>'
+  }
+}
+
+// ---------------- boot ----------------
+refreshLedger()
+setInterval(refreshLedger, 5000)
+</script>
+</body>
+</html>

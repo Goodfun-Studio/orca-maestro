@@ -26,11 +26,14 @@ const LineSchema = z.object({
   id: z.string(),
   topicId: z.string(),
   workerId: z.string().optional(),  // 分配给哪个 worker bot
+  parentLineId: z.string().optional(),
   role: z.string(),
   spec: z.string().min(1),
   acceptance: z.array(z.string().min(1)).min(1),
   dispatchId: z.string().optional(),
   workspaceId: z.string().optional(),
+  terminalId: z.string().optional(),
+  path: z.string().nullable().optional(),
   agent: z.string().optional(),
   status: z.enum(['draft', 'dispatched', 'running', 'reported', 'verifying', 'accepted', 'rejected', 'needs-owner']),
   rejectCount: z.number().default(0),
@@ -158,12 +161,8 @@ class Store {
   // Worker 管理
   async getWorkers() {
     const workersPath = join(this.ledgerDir, 'workers.json')
-    try {
-      return await this.readJSON(workersPath)
-    } catch (err) {
-      if (err.code === 'ENOENT') return []
-      throw err
-    }
+    const data = await this.readJSON(workersPath)
+    return Array.isArray(data) ? data : []
   }
 
   async registerWorker(worker) {
@@ -256,6 +255,23 @@ async function createServer(ledgerDir = LEDGER_DIR) {
     return { ok: true, topicId: body.id }
   })
 
+  // GET /topics — 列出所有话题 id
+  fastify.get('/topics', async () => {
+    const { readdir } = await import('node:fs/promises')
+    try {
+      const entries = await readdir(ledgerDir ?? LEDGER_DIR, { withFileTypes: true })
+      const topicIds = []
+      for (const e of entries) {
+        if (!e.isDirectory() || !e.name.startsWith('topic')) continue
+        topicIds.push(e.name)
+      }
+      return { topicIds }
+    } catch (err) {
+      if (err.code === 'ENOENT') return { topicIds: [] }
+      throw err
+    }
+  })
+
   // GET /topic/:topicId - 读话题
   fastify.get('/topic/:topicId', async (request, reply) => {
     const { topicId } = request.params
@@ -323,7 +339,108 @@ async function createServer(ledgerDir = LEDGER_DIR) {
     return { ok: true }
   })
 
-  // POST /topic/:topicId/line/:lineId/reject - 打回
+  // POST /topic/:topicId/line/:lineId/ask — worker 提问（挂起本线）
+  fastify.post('/topic/:topicId/line/:lineId/ask', async (request, reply) => {
+    const { topicId, lineId } = request.params
+    const AskSchema = z.object({
+      question: z.string().min(1),
+      options: z.array(z.string()).default([]),
+      recommendation: z.string().default(''),
+    })
+    const body = AskSchema.parse(request.body)
+
+    const line = await store.getLine(topicId, lineId)
+    if (!line) {
+      reply.code(404).send({ error: 'Line not found' })
+      return
+    }
+
+    line.status = 'needs-owner'
+    await store.saveLine(topicId, line)
+
+    await store.appendLedger(topicId, {
+      timestamp: Date.now(),
+      action: `ask:${lineId}`,
+      target: lineId,
+      reason: body.question,
+      artifacts: body.options,
+      decision: {
+        type: 'owner-needed',
+        status: 'open',
+        question: body.question,
+        recommendation: body.recommendation,
+      },
+    })
+
+    return { ok: true, status: line.status }
+  })
+
+  // POST /topic/:topicId/line/:lineId/delegate — worker 登记子线（等 Master 派活）
+  fastify.post('/topic/:topicId/line/:lineId/delegate', async (request, reply) => {
+    const { topicId, lineId } = request.params
+    const DelegateSchema = z.object({
+      subLineId: z.string().min(1),
+      role: z.string().min(1),
+      spec: z.string().min(1),
+      acceptance: z.array(z.string().min(1)).min(1),
+    })
+    const body = DelegateSchema.parse(request.body)
+
+    const parent = await store.getLine(topicId, lineId)
+    if (!parent) {
+      reply.code(404).send({ error: 'Line not found' })
+      return
+    }
+
+    const subLine = {
+      id: body.subLineId,
+      topicId,
+      parentLineId: lineId,
+      role: body.role,
+      spec: body.spec,
+      acceptance: body.acceptance,
+      status: 'needs-owner',
+      rejectCount: 0,
+      overrideCount: 0,
+      evidence: [],
+    }
+    await store.saveLine(topicId, subLine)
+
+    await store.appendLedger(topicId, {
+      timestamp: Date.now(),
+      action: `delegate:${lineId} → ${body.subLineId}`,
+      target: body.subLineId,
+      reason: `由 ${lineId} 委派：${body.spec.slice(0, 80)}`,
+    })
+
+    return { ok: true, subLineId: body.subLineId }
+  })
+
+  // POST /topic/:topicId/line/:lineId/dispatch — 登记 worktree
+  fastify.post('/topic/:topicId/line/:lineId/dispatch', async (request, reply) => {
+    const { topicId, lineId } = request.params
+    const DispatchSchema = z.object({
+      workspaceId: z.string().min(1),
+      terminalId: z.string().nullable().optional(),
+      path: z.string().nullable().optional(),
+    })
+    const body = DispatchSchema.parse(request.body)
+
+    const line = await store.getLine(topicId, lineId)
+    if (!line) {
+      reply.code(404).send({ error: 'Line not found' })
+      return
+    }
+
+    line.workspaceId = body.workspaceId
+    line.path = body.path ?? null
+    if (body.terminalId) line.terminalId = body.terminalId
+    if (line.status === 'draft') line.status = 'dispatched'
+    await store.saveLine(topicId, line)
+
+    return { ok: true }
+  })
+
   fastify.post('/topic/:topicId/line/:lineId/reject', async (request, reply) => {
     const { topicId, lineId } = request.params
     const RejectSchema = z.object({
