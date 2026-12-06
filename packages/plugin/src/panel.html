@@ -229,17 +229,10 @@ function renderOrgs() {
       .concat((o.projects || []).map((p) => `<option value="${p.id}" ${p.id === o.projectId ? 'selected' : ''}>${esc(p.name)}</option>`))
       .join('')
 
-    // 成员角色
-    const roleOpts = (cur) => state.roles
-      .map((r) => `<option value="${r}" ${r === cur ? 'selected' : ''}>${r}</option>`).join('')
+    // worker = 群成员里除 master 外的其余 bot（来自 Orca 群组，不在这里配）
     const members = (o.workers || []).length
-      ? o.workers.map((w) => `
-          <div class="row" style="margin-top:4px">
-            <span class="tiny" style="flex:2"><code>${esc(w.botName)}</code></span>
-            <select id="r-${w.botId}" style="max-width:120px">${roleOpts(w.role)}</select>
-            <button style="padding:2px 8px" onclick="saveRole('${o.orgId}','${w.botId}','${esc(w.botName)}')">保存</button>
-          </div>`).join('')
-      : '<div class="tiny muted" style="margin-top:4px">没有其他成员（成员由 Orca 群组决定）</div>'
+      ? o.workers.map((w) => `<div class="tiny" style="margin-top:4px">· <code>${esc(w.botName)}</code></div>`).join('')
+      : '<div class="tiny muted" style="margin-top:4px">没有其他成员。在 Orca 群组里拉人进来即可。</div>'
 
     return `<div class="org${pending}">
       <div style="font-weight:600">${esc(o.name)}${badge}</div>
@@ -265,7 +258,8 @@ function renderOrgs() {
       </div>
 
       <div class="block">
-        <div class="blockTitle">成员角色（除 master 外都是 worker）</div>
+        <div class="blockTitle">Worker（群成员里除 master 外的其余 bot）</div>
+        <div class="tiny muted" style="margin-bottom:4px">成员由 Orca 群组决定，人格用各自 bot 的 SOUL.md</div>
         ${members}
       </div>
     </div>`
@@ -326,12 +320,54 @@ window.saveProject = async (orgId) => {
   } catch (e) { msg($('pmsg-' + orgId), '保存失败：' + e.message) }
 }
 
-window.saveRole = async (orgId, botId, botName) => {
-  const role = $('r-' + botId).value
+let botTemplates = []
+
+async function loadTemplates() {
   try {
-    await req('orgs.setRole', { orgId, botId, botName, role })
-    await refreshOrgs()
-  } catch (e) { alert('保存失败：' + e.message) }
+    const res = await req('bots.templates')
+    botTemplates = res?.templates || []
+    if (!botTemplates.length) return
+    if (($('bMsg').textContent || '').startsWith('模板加载失败')) {
+      $('bMsg').textContent = ''
+      $('bMsg').className = ''
+    }
+    const cur = $('bTemplate').value
+    $('bTemplate').innerHTML = botTemplates
+      .map((t) => `<option value="${t.id}" ${t.id === cur ? 'selected' : ''}>${esc(t.label)}</option>`).join('')
+    if (!cur) applyTemplate()
+  } catch (e) {
+    msg($('bMsg'), '模板加载失败：' + e.message)
+  }
+}
+
+function applyTemplate() {
+  const t = botTemplates.find((x) => x.id === $('bTemplate').value)
+  if (!t) return
+  $('bPurpose').value = t.purpose || ''
+  if (t.agent) $('bAgent').value = t.agent
+  if (!$('bName').value) $('bName').placeholder = `bot 名，如 ${t.id}-1`
+}
+
+$('bTemplate').onchange = applyTemplate
+
+$('bCopy').onclick = async () => {
+  try {
+    await navigator.clipboard.writeText($('bMsg2').textContent)
+    msg($('bMsg'), '已复制，去 bot 的聊天里粘贴', 'ok')
+  } catch {
+    msg($('bMsg'), '复制失败，手动选中上面的文字吧')
+  }
+}
+
+$('bOpenChat').onclick = async () => {
+  const botName = $('bChatBot').value
+  if (!botName) return msg($('bChatMsg'), '先选一个 bot')
+  try {
+    const r = await req('bots.openChat', { botName })
+    msg($('bChatMsg'), `已打开 ${botName} 的「${r.title || 'Home'}」聊天`, 'ok')
+  } catch (e) {
+    msg($('bChatMsg'), '打开失败：' + e.message)
+  }
 }
 
 $('bPropose').onclick = async () => {
@@ -395,7 +431,7 @@ $('dGo').onclick = async () => {
   const topicId = $('dTopic').value
   const lineId = $('dLine').value.trim()
   const sel = $('dBot').value
-  const [botId, botName, botRole, projectId] = sel.split('|')
+  const [botId, botName, projectId] = sel.split('|')
   const spec = $('dSpec').value.trim()
   const acceptance = $('dAcc').value.split('\n').map((s) => s.trim()).filter(Boolean)
 
@@ -408,7 +444,7 @@ $('dGo').onclick = async () => {
   $('dGo').disabled = true
   msg($('dMsg'), '派活中…', 'muted')
   try {
-    const r = await req('line.dispatch', { projectId, topicId, lineId, botId, botName, role: botRole, spec, acceptance, agent: 'pi' })
+    const r = await req('line.dispatch', { projectId, topicId, lineId, botId, botName, spec, acceptance, agent: 'pi' })
     msg($('dMsg'), `已派活给 ${botName} → ${r.path || r.workspaceId}`, 'ok')
     refreshBoard()
   } catch (e) { msg($('dMsg'), '派活失败：' + e.message) }
@@ -433,18 +469,20 @@ async function refreshBoard() {
       `<option value="${t.topic.id}">${esc(t.topic.goal)}</option>`).join('')
     $('dTopic').innerHTML = topicOpts
 
-    // 手工派活的 bot 下拉：所有组织的 worker
-    const workers = state.orgs.flatMap((o) =>
-      o.workers.map((w) => ({
-        botId: w.botId,
-        botName: w.botName || w.botId,
-        role: w.role || '',
-        projectId: o.orgId,
-        orgName: o.name,
-      })))
+    // 补派用：各组织里除 master 外的成员；仓库取该组织的默认仓库
+    const workers = state.orgs
+      .filter((o) => o.kind !== 'ghost' && o.projectId)
+      .flatMap((o) =>
+        (o.workers || []).map((w) => ({
+          botId: w.botId,
+          botName: w.botName,
+          projectId: o.projectId,
+          orgName: o.name,
+        }))
+      )
     $('dBot').innerHTML = workers.length
-      ? workers.map((w) => `<option value="${w.botId}|${w.botName}|${w.role}|${w.projectId}">${esc(w.orgName)} / ${esc(w.botName)}${w.role ? ' · ' + w.role : ''}</option>`).join('')
-      : '<option value="">没有 worker（先在组织里加）</option>'
+      ? workers.map((w) => `<option value="${w.botId}|${w.botName}|${w.projectId}">${esc(w.orgName)} / ${esc(w.botName)}</option>`).join('')
+      : '<option value="">没有可用成员（在 Orca 群组里拉人，或给组织设默认仓库）</option>'
 
     if (!state.topics.length) { $('board').textContent = '无话题'; return }
 

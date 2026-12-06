@@ -160,6 +160,33 @@ async function startLedgerProcess() {
 
 const GROUP_PREFIX = 'bot-group'
 
+/** bot 的目录：~/.orca/bots/<slug>/，用 bot.json 里的 id/name 对上 */
+async function botSoul(botId, botName) {
+  const { readdir } = await import('node:fs/promises')
+  const root = join(homedir(), '.orca', 'bots')
+  let dirs = []
+  try {
+    dirs = await readdir(root, { withFileTypes: true })
+  } catch {
+    return ''
+  }
+  for (const d of dirs) {
+    if (!d.isDirectory() || d.name.startsWith('group-')) continue
+    const meta = await readFile(join(root, d.name, 'bot.json'), 'utf-8').catch(() => null)
+    if (!meta) continue
+    let m
+    try {
+      m = JSON.parse(meta)
+    } catch {
+      continue
+    }
+    if (m.id !== botId && m.name !== botName) continue
+    const soul = await readFile(join(root, d.name, 'SOUL.md'), 'utf-8').catch(() => '')
+    return soul || ''
+  }
+  return ''
+}
+
 /** 扫所有 bot 的聊天，聚出群组：{ title: { title, members:[{botName, chatId}] } } */
 async function listGroups() {
   let bots = []
@@ -239,19 +266,18 @@ async function dispatchLine(orca, { projectId, topicId, lineId, botId, botName, 
     }),
   })
 
-  // 2. 读角色人格（roles/<role>.md），随 prompt 一起注入
-  let soul = ''
-  if (role) {
-    try {
-      soul = await readFile(fileURLToPath(new URL(`../roles/${role}.md`, import.meta.url)), 'utf-8')
-    } catch {
-      soul = ''
-    }
+  // 2. 人格：优先用这个 bot 自己的 SOUL.md，其次 roles/<role>.md 兜底
+  let soul = await botSoul(botId, botName)
+  if (!soul && role) {
+    soul = await readFile(
+      fileURLToPath(new URL(`../roles/${role}.md`, import.meta.url)),
+      'utf-8'
+    ).catch(() => '')
   }
 
   // 3. 建 worktree 并拉起 agent（prompt 里告知 lineId）
   const prompt = [
-    soul ? `## 你的身份\n\n你以 **${botName || botId}**（角色：${role}）的身份工作。\n\n${soul}` : '',
+    soul ? `## 你的身份\n\n你是 **${botName || botId}**。\n\n${soul}` : '',
     `## 任务（line: ${lineId}）`,
     spec,
     '',
@@ -668,73 +694,7 @@ export default async function activate(orca) {
   })
 
   // 把 bot 加进组织并规定角色（除 master 外都是 worker）
-  orca.panels.handle('orgs.addWorker', async ({ orgId, botId, botName, role }) => {
-    if (!botId) throw Object.assign(new Error('先选一个 bot'), { code: 'invalid_params' })
-    if (!role) throw Object.assign(new Error('先选角色'), { code: 'invalid_params' })
-
-    const l = await ledger()
-    const { bots, orgs } = await l.call('/bots')
-    const org = orgs.find((o) => o.orgId === orgId)
-    if (org?.masterBotId === botId) throw Object.assign(new Error('它已经是这个组织的 master 了'), { code: 'conflict' })
-
-    // 名字优先取面板传来的，其次查 Orca 真实 bot 列表，最后退回 id
-    let name = botName || bots.find((b) => b.botId === botId)?.botName || ''
-    if (!name) {
-      const real = await listOrcaBots()
-      name = real.find((b) => b.botId === botId)?.botName || botId
-    }
-
-    await l.call('/bot', {
-      method: 'POST',
-      body: JSON.stringify({
-        botId,
-        botName: name,
-        orgId,
-        role,
-        purpose: bots.find((b) => b.botId === botId)?.purpose || '',
-        agent: org?.agent || 'pi',
-      }),
-    })
-    return { ok: true, botName: name }
-  })
-
   // 给群组里的成员绑角色（成员资格由 Orca 群组决定，这里只定角色）
-  orca.panels.handle('orgs.setRole', async ({ orgId, botId, botName, role }) => {
-    const l = await ledger()
-    const { bots, orgs } = await l.call('/bots')
-    const org = orgs.find((o) => o.orgId === orgId) || {}
-    const bot = bots.find((b) => b.botId === botId)
-    await l.call('/bot', {
-      method: 'POST',
-      body: JSON.stringify({
-        botId,
-        botName: botName || bot?.botName || '',
-        orgId,
-        role: role || '',
-        purpose: bot?.purpose || '',
-        agent: org.agent || 'pi',
-      }),
-    })
-    return { ok: true }
-  })
-
-  orca.panels.handle('orgs.removeWorker', async ({ botId }) => {
-    const l = await ledger()
-    const { bots } = await l.call('/bots')
-    const bot = bots.find((b) => b.botId === botId)
-    await l.call('/bot', {
-      method: 'POST',
-      body: JSON.stringify({
-        botId,
-        botName: bot?.botName || '',
-        orgId: '',
-        role: bot?.role || '',
-        purpose: bot?.purpose || '',
-      }),
-    })
-    return { ok: true }
-  })
-
   // 话题
   // 打开某个 bot 的 Home 聊天——bot 只能在自己的聊天里发起创建 bot
   orca.panels.handle('bots.openChat', async ({ botName }) => {
@@ -847,10 +807,12 @@ export default async function activate(orca) {
 
     const { masterToken } = await l.call(`/topic/${topicId}/master-token`, { method: 'POST', body: '{}' })
 
-    let soul = ''
-    try {
-      soul = await readFile(fileURLToPath(new URL('../roles/master.md', import.meta.url)), 'utf-8')
-    } catch {}
+    let soul = await readFile(
+      fileURLToPath(new URL('../roles/master.md', import.meta.url)),
+      'utf-8'
+    ).catch(() => '')
+    const masterSoul = await botSoul(master.botId, master.botName)
+    if (masterSoul) soul = `${masterSoul}\n\n---\n\n${soul}`
 
     const prompt = [
       soul,
