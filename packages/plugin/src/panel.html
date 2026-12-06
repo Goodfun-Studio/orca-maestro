@@ -26,8 +26,8 @@
     padding: 6px 12px; border-radius: 6px; border: 1px solid var(--orca-border, #ddd);
     background: var(--orca-secondary, #f5f5f5); color: inherit; font: inherit; cursor: pointer;
   }
-  button.primary { background: var(--orca-primary, #2563eb); border-color: transparent; color: #fff; }
-  button.danger { background: var(--orca-destructive, #dc2626); border-color: transparent; color: #fff; }
+  button.primary { background: var(--orca-primary, #2563eb); border-color: transparent; color: var(--orca-primary-foreground, #fff); }
+  button.danger { background: var(--orca-destructive, #dc2626); border-color: transparent; color: var(--orca-destructive-foreground, #fff); }
   button:disabled { opacity: .5; cursor: default; }
   .row { display: flex; gap: 6px; align-items: center; }
   .row > * { flex: 1; }
@@ -87,7 +87,14 @@
       <input id="dLine" placeholder="线 ID，如 line-ui" />
       <select id="dWorker"></select>
       <select id="dProject"></select>
-      <input id="dAgent" placeholder="agent，如 claude / codex / pi" value="claude" />
+      <select id="dAgent">
+        <option value="pi">pi</option>
+        <option value="claude">claude</option>
+        <option value="codex">codex</option>
+        <option value="cursor">cursor</option>
+        <option value="opencode">opencode</option>
+        <option value="antigravity">antigravity</option>
+      </select>
       <textarea id="dSpec" placeholder="任务说明"></textarea>
       <textarea id="dAcc" placeholder="本线验收标准，每行一条"></textarea>
       <button id="dGo" class="primary">派活</button>
@@ -208,6 +215,8 @@ $('dGo').onclick = async () => {
 
   if (!topicId) return msg($('dMsg'), '没有话题')
   if (!lineId) return msg($('dMsg'), '线 ID 不能为空')
+  if (!workerId) return msg($('dMsg'), '还没有注册 worker，先在上面注册一个')
+  if (!projectId) return msg($('dMsg'), '还没有 git 项目，先在 Orca 里添加一个仓库')
   if (!spec) return msg($('dMsg'), '任务说明不能为空')
   if (!acceptance.length) return msg($('dMsg'), '验收标准不能为空')
 
@@ -218,7 +227,7 @@ $('dGo').onclick = async () => {
   try {
     const r = await req('line.dispatch', {
       projectId, topicId, lineId, workerId, role, spec, acceptance,
-      agent: $('dAgent').value.trim() || 'claude',
+      agent: $('dAgent').value,
     })
     msg($('dMsg'), `已派活 → ${r.path || r.workspaceId}`, 'ok')
     refreshBoard()
@@ -289,6 +298,8 @@ async function refreshProjects() {
 // ---------------- boot ----------------
 refreshLedger()
 setInterval(refreshLedger, 5000)
+// 清单与看板也定时自愈：面板页可能比数据活得久
+setInterval(() => { refreshWorkers(); refreshBoard() }, 8000)
 </script>
 </body>
 </html>

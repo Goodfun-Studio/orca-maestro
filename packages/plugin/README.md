@@ -1,212 +1,159 @@
-# orca-maestro
+# orca-maestro 插件（Maestro）
 
-**Orca 插件** — Master/Worker 编排治理层
+Orca 插件：把"派活 → 干完 → 验收 → 打回"这套治理流程做进侧边栏面板。
 
-把 clawd 的 persona-master 工作循环搬到 Orca：接活、拆线、派活、收结果、验收、收敛、上报，不合格打回。
-
-**强制力来源**：[orca-ledger](https://github.com/Goodfun-Studio/orca-ledger)（独立守护进程，99% 强制力）
+执行靠 Orca 自己的 worktree + agent，台账靠 [orca-ledger](../ledger)，本插件只负责**注入身份、派活、收证据、下判决**。
 
 ---
 
-## 功能
+## 已实测通过的流程
 
-- **角色注入** — `agent.prompt.before` 自动注入角色人格 + 验收标准
-- **MCP 工具** — worker 通过 4 个 MCP 工具回报、提问、交证据
-- **看板** — 只读面板，显示所有 topic 和 lines 的状态
-- **打回计数** — 2 次打回自动升级 `needsOwnerAttention`
-- **升级通知** — statusBar 显示需要你决定的线数量
+在真机（Orca 1.4.291 / macOS / agent = pi）上端到端跑通过：
+
+```
+面板派活
+  → 建独立 worktree（分支 IvyWooo/topic-demo/line-xxx）
+  → 写 .orca-maestro/{line.json, mcp-server.js}
+  → 拉起 agent，prompt 里带任务 + 验收标准 + 回报纪律
+  → agent 改文件，调用 MCP 工具 maestro_report
+  → 台账 line 变 reported，证据入账
+  → 面板点"通过" → accepted；全部通过后 topic 自动 done
+```
+
+同时验证了三条护栏：别的线的 token 打不进来（403）、空 summary/理由被拒（400）、打回两次自动置
+`needsOwnerAttention`。
 
 ---
 
 ## 安装
 
-### 1. 先启动 orca-ledger 守护进程
-
 ```bash
-# 安装 orca-ledger
-git clone https://github.com/Goodfun-Studio/orca-ledger.git
-cd orca-ledger
-npm install
-npm link
+# 1. 装依赖并启动台账
+cd orca-maestro-mono && npm install
+npm run ledger:start && npm run ledger:status
 
-# 启动守护进程
-orca-ledger start
-orca-ledger status  # 确认运行
+# 2. 装插件（会要求授权，--approve 用报错里给的指纹）
+orca plugin install packages/plugin --json
+orca plugin install packages/plugin --json --approve <指纹>
+
+# 3. 打开面板
+orca plugin open local.maestro --panel board
 ```
 
-### 2. 安装插件
-
-```bash
-cd orca-maestro
-npm install
-```
-
-在 Orca 中：
-- 打开插件管理
-- 加载本地插件目录 `orca-maestro`
+面板左上角就能启停 ledger，不必再回命令行。
 
 ---
 
-## 工作流
+## 面板用法
 
-### Master 端（你）
+从上到下四块：
 
-1. **新建话题**
-   ```
-   打开 Maestro 面板 → 新建话题
-   填写：目标、边界、验收标准
-   ```
+### 1. Ledger
+绿点=运行中（显示端口），红点=未运行。「启动/停止」直接控制守护进程，5 秒轮询。
 
-2. **派活**
-   ```
-   命令：maestro.startLine
-   填写：lineId、角色、spec、验收标准
-   ```
-   
-   插件会：
-   - 调 ledger API 新建 line，拿到 lineToken
-   - 注册 `workspace:${workspaceId}` → `lineId` 映射
-   - 调 `orca orchestration worker-start`，注入 `LEDGER_LINE_TOKEN`
+### 2. Worker 清单
+先注册才能派活。填 `bot id`（如 `worker-fe`）+ `角色`（如 `frontend-dev`，对应
+`roles/<role>.md` 人格文件），点注册。清单存在台账里，所有平台共用。
 
-3. **验收**
-   - Worker 完成后调 `maestro_report`，line 状态变 `reported`
-   - 你在面板上看到证据列表
-   - 命令：`maestro.verdict`，下判决（pass/fail）
+### 3. 新建话题
+- **目标**：一句话
+- **边界**：不要动什么（可空）
+- **验收标准**：每行一条，**必须能被命令验证**
 
-4. **打回**
-   - 判决 fail → ledger 记 `rejectCount`
-   - 第 2 次打回 → `needsOwnerAttention: true` + 桌面通知
+> 验收标准写不成就别开工。`归档入口在右键菜单里可见` 无法验证；
+> `SessionRow.spec.tsx 覆盖该项、vitest 通过` 可以。
 
-### Worker 端（AI agent）
+### 4. 派活
+选话题 → 填线 ID（如 `line-ui`）→ 选 worker → 选项目 → 选 agent → 写任务 → 写本线验收标准 → 派活。
 
-Worker 拿到的环境变量：
-```bash
-LEDGER_LINE_TOKEN=<lineToken>
-LEDGER_TOPIC_ID=<topicId>
-LEDGER_LINE_ID=<lineId>
-LEDGER_ROLE=frontend-dev
-LEDGER_ACCEPTANCE='["SessionRow.spec.tsx 覆盖归档项","vitest 输出含 passed"]'
-```
+派活后：
 
-Worker 会话自动挂载 MCP server `maestro`，提供 4 个工具：
+- 新 worktree 建在 Orca 的 workspace 目录下
+- `.orca-maestro/line.json` 存本线的 `lineToken`、角色、验收标准
+- `.orca-maestro/mcp-server.js` 是 agent 用的 MCP server（随 worktree 落地，无需全局安装）
+- agent 被拉起，第一句就是这个任务 + 回报纪律
 
-#### 1. `maestro_get_context`
-```json
-{} 
-// 返回：lineId, topicId, role, acceptance
-```
-
-#### 2. `maestro_evidence`
-```json
-{
-  "lineId": "line-ui",
-  "kind": "test",
-  "path": "/workspace/src/SessionRow.spec.tsx"
-}
-```
-
-#### 3. `maestro_report`（必须调，否则线停在 running）
-```json
-{
-  "lineId": "line-ui",
-  "outcome": "ok",
-  "summary": "已添加归档项并覆盖测试",  // ❌ 空字符串被拒（400）
-  "evidence": ["/workspace/src/SessionRow.spec.tsx"],
-  "commands": ["vitest SessionRow.spec.tsx"]
-}
-```
-
-#### 4. `maestro_ask`
-```json
-{
-  "lineId": "line-ui",
-  "question": "验收标准说'SessionRow 有归档项'，是指右键菜单还是工具栏按钮？",
-  "options": ["右键菜单", "工具栏按钮"],
-  "recommendation": "右键菜单"
-}
-```
+### 5. 话题看板
+每条线显示 worker、状态、打回次数、证据数，带「通过 / 打回」两个按钮。
 
 ---
 
-## 角色人格
+## Worker 侧看到什么
 
-放在 `roles/<role>.md`，格式：
+agent 拿到 4 个 MCP 工具（服务名 `maestro`）：
 
-```markdown
-# frontend-dev - 前端开发者
+| 工具 | 作用 |
+|---|---|
+| `maestro_context` | 读本线 lineId / 角色 / 验收标准 |
+| `maestro_report` | 回报结果（**summary 必填**，evidence 用绝对路径，commands 写实际跑过的命令） |
+| `maestro_ask` | 提问，然后把线挂起等 Master |
+| `maestro_delegate` | 把子任务登记到同话题下，等 Master 决定派给谁 |
 
-你是一名前端开发者，专注于 React / TypeScript / Tailwind CSS。
+身份来自 cwd 向上的 `.orca-maestro/line.json`，所以 agent 不需要环境变量。
+也可以用 `LEDGER_LINE_TOKEN` / `LEDGER_LINE_ID` 覆盖，方便手工测试。
 
-## 工作原则
-1. 代码先行 — 先写代码，后解释
-2. 测试覆盖 — 每个功能必须有对应的 vitest 测试
-...
-
-## 验收标准格式要求
-你收到的验收标准都是**可证伪的命题**...
-
-## 回报格式
-完成工作后，必须调用 `maestro_report` 工具回报...
-```
-
-插件会在 `agent.prompt.before` 时注入：
-```
-${soul}
-
-## 本线验收标准
-${acceptance.join('\n')}
-
-${原始 prompt}
-```
+**agent 不调 `maestro_report`，这条线就一直停在 `running`** —— 这是故意的：不回报等于没交付。
 
 ---
 
-## 架构
+## 命令（命令面板）
 
-```
-Master 会话（你，带 maestro skill）
-    │ 只认三件事：start_line / verdict / escalate
-    ▼
-orca-maestro 插件（trusted-worker，独立 Node 进程）
-    │ · hook 注入角色
-    │ · MCP server 给 worker 4 个工具
-    │ · 面板渲染线表
-    ▼
-orca-ledger 守护进程（HTTP server，唯一写入者）
-    │ · 台账文件唯一写入者
-    │ · Per-dispatch token 隔离
-    │ · 计数、状态机、验收判决
-    ▼
-Orca 内置编排（run / task / dispatch / worker-start）
-```
+| 命令 | 作用 |
+|---|---|
+| `Maestro: 启动 Ledger` | 后台起守护进程并等到就绪 |
+| `Maestro: 停止 Ledger` | 优雅关闭 |
+| `Maestro: Ledger 状态` | 打印端口/是否运行 |
+
+业务操作都在面板里（命令没有输入框，不适合填多行验收标准）。
 
 ---
 
-## 与纯 clawd 对比
+## 踩过的坑（都已修）
 
-| | clawd persona-master | orca-maestro |
+| 现象 | 原因 | 结果 |
 |---|---|---|
-| 执行 | a2aAsync + 各 persona 会话 | Orca dispatch（worktree 隔离） |
-| 体感 | 全在聊天里 | 有看板、有 workspace、能看 diff |
-| 代码现场 | 弱（worker 自己找目录） | 强（worktree + editor + browser） |
-| 台账 | daemon 托管（不可绕） | orca-ledger 守护进程（99% 强制力） |
-| 核验 | daemon + line-watcher | verifier agent（独立 worktree） |
-| 成熟度 | 生产在用 | Alpha 插件 |
+| worker 一启动就崩 | `homedir` 从 `node:path` 导入（应从 `node:os`） | 已修 |
+| agent 拿到的 MCP server 起不来 | Orca 对 `mcpServers.command/args` **不做变量展开**，`${pluginDir}` 和 `$HOME` 都会被原样写进 launch 文件 | 改成派活时把 server 拷进 worktree，manifest 用相对路径 `.orca-maestro/mcp-server.js`（agent 的 cwd 就是 worktree） |
+| 面板 worker 列表报错/为空 | `GET /workers` 在文件不存在时返回 `null` 而不是 `[]` | 已修 |
+| 面板数据不刷新 | 只在 ledger 状态翻转时刷新 | 改成 5s/8s 定时自愈 |
 
-**结论**：治理强度 clawd 稍强（daemon 强制 100%），现场体验 orca-maestro 强（worktree + diff + 看板）。
-
----
-
-## 下一步
-
-- [ ] 补全命令实现（`maestro.topic`、`maestro.startLine`、`maestro.verdict`）
-- [ ] 写 verifier 自动核验逻辑
-- [ ] 补 `maestro_ask` 的 Master 通知
-- [ ] launchd 托管 orca-ledger
-- [ ] 更多角色人格（backend-dev、reviewer、tester）
+另外：`agent.launch` / `workspace.create` **不支持注入环境变量**，所以 lineToken 只能走
+worktree 里的标记文件，这也是上面改用相对路径 MCP 的另一个原因。
 
 ---
 
-## License
+## 已知限制
 
-MIT
+- **Claude Code 在本机跑不起来**：`claude` CLI 与 Node v26 不兼容（`Cannot read properties of
+  undefined (reading 'prototype')`），与本插件无关。面板里 agent 默认选 `pi`。
+- 插件系统仍是 Alpha，Host API 会随版本演进；manifest 里钉了 `engines.orca >= 1.4.291`。
+- 面板不能往终端里打字，只有插件 worker 有 `terminal:send`；所以面板只做「派活 + 判决」，不介入对话。
+- 台账是文件，理论上同 UID 的进程能绕过 API 直接改。per-dispatch token 只保证**跨线**不可写；
+  真要封死得靠容器隔离。
+
+---
+
+## 文件
+
+```
+src/
+  worker.js      # 插件主进程：面板 handler + 命令 + 事件 + 派活逻辑
+  mcp-server.js  # 派活时拷进 worktree，给 agent 用的 4 个工具
+  panel.html     # 侧边栏面板（html 面板，直连台账 HTTP）
+```
+
+---
+
+## 开发
+
+```bash
+# 边改边看：会热重载并截图
+orca plugin dev watch . --check --shot .orca/shots
+
+# 直接调 handler 测试（不需要开面板）
+orca plugin dev request local.maestro line.dispatch --data '{...}' --json
+
+# 校验 + 看它要什么权限
+orca plugin validate . --json
+orca plugin inspect . --json
+```
