@@ -85,6 +85,17 @@ Token: rY1CO3BGxBucBvbB...
 - 打开插件管理
 - 加载本地插件目录 `packages/plugin`
 
+### 4. 安装 Pi 技能（可选）
+
+```bash
+npm run pi:install
+```
+
+或手动复制：
+```bash
+cp -r packages/pi-skill ~/.pi/agent/skills/pi-maestro
+```
+
 ---
 
 ## 包说明
@@ -117,6 +128,29 @@ npm run ledger:test
 - 打回升级通知（statusBar + 桌面通知）
 
 **详细文档**：[packages/plugin/README.md](./packages/plugin/README.md)
+
+### packages/pi-skill
+
+**Pi 技能** — 第二个平台适配
+
+**核心功能**：
+- 调 ledger HTTP API（createTopic / startLine / reject / accept）
+- 返回环境变量给 Pi subagent
+- 复用 MCP server（同一套 4 个工具）
+- 复用角色人格文件
+
+**使用方式**：
+```bash
+# 安装到 Pi
+npm run pi:install
+
+# 或手动复制
+cp -r packages/pi-skill ~/.pi/agent/skills/pi-maestro
+cp packages/plugin/roles/*.md ~/.pi/agent/skills/pi-maestro/roles/
+cp packages/plugin/src/mcp-server.js ~/.pi/agent/skills/pi-maestro/
+```
+
+**详细文档**：[packages/pi-skill/README.md](./packages/pi-skill/README.md)
 
 ---
 

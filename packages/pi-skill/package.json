@@ -1,0 +1,22 @@
+{
+  "name": "@orca-maestro/pi-skill",
+  "version": "0.1.0",
+  "description": "Pi 技能 - Master/Worker 编排治理层",
+  "type": "module",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"No tests yet\""
+  },
+  "keywords": [
+    "pi",
+    "maestro",
+    "master-worker",
+    "orchestration",
+    "ledger"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "author": "Goodfun Studio",
+  "license": "MIT"
+}

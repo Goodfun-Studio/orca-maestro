@@ -11,7 +11,8 @@
     "ledger:start": "npm run start -w packages/ledger",
     "ledger:status": "npm run status -w packages/ledger",
     "ledger:test": "npm run test -w packages/ledger",
-    "plugin:dev": "npm run dev -w packages/plugin"
+    "plugin:dev": "npm run dev -w packages/plugin",
+    "pi:install": "cp -r packages/pi-skill ~/.pi/agent/skills/pi-maestro && echo 'Pi skill installed'"
   },
   "engines": {
     "node": ">=20"
