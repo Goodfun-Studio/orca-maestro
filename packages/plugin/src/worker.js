@@ -154,6 +154,70 @@ async function startLedgerProcess() {
 }
 
 // ============================================================
+// 群组（Orca bot group）：组织 = 群组
+// 群组没有独立 id，只暴露「每个成员各自的成员聊天 id」，所以用标题认群
+// ============================================================
+
+const GROUP_PREFIX = 'bot-group'
+
+/** 扫所有 bot 的聊天，聚出群组：{ title: { title, members:[{botName, chatId}] } } */
+async function listGroups() {
+  let bots = []
+  try {
+    bots = await listOrcaBots()
+  } catch {
+    return {}
+  }
+  const groups = {}
+  for (const b of bots) {
+    let chats = []
+    try {
+      const res = await orcaCli(['bot', 'chats', '--bot', b.botName, '--json'])
+      chats = res?.result?.chats ?? res?.chats ?? []
+    } catch {
+      continue
+    }
+    for (const c of chats) {
+      if (!String(c.id).startsWith(GROUP_PREFIX)) continue
+      const g = (groups[c.title] ||= { title: c.title, members: [] })
+      g.members.push({ botId: b.botId, botName: b.botName, chatId: c.id })
+    }
+  }
+  return groups
+}
+
+/** 往群里发一条（会唤醒收件人；用 master 收，尽量少唤醒） */
+async function announce(orgId, subject, body) {
+  try {
+    const l = await ledger()
+    const { orgs } = await l.call('/orgs')
+    const org = orgs.find((o) => o.orgId === orgId)
+    if (!org) return { ok: false, reason: 'org not found' }
+
+    const groups = await listGroups()
+    const title = org.name || String(orgId).replace(/^group:/, '')
+    const group = groups[title]
+    if (!group) return { ok: false, reason: `群组「${title}」不存在` }
+
+    const member = group.members.find((m) => m.botId === org.masterBotId) || group.members[0]
+    if (!member) return { ok: false, reason: '群组没有成员' }
+
+    await orcaCli([
+      'orchestration', 'send',
+      '--to', `bot:${member.botName}`,
+      '--chat', member.chatId,
+      '--type', 'handoff',
+      '--subject', subject,
+      '--body', body,
+      '--json',
+    ])
+    return { ok: true, to: member.botName }
+  } catch (err) {
+    return { ok: false, reason: err.message }
+  }
+}
+
+// ============================================================
 // 派活：workspace.create + 写标记文件（agent.launch 不能注入 env）
 // ============================================================
 
@@ -280,6 +344,16 @@ async function pollDispatchQueue(orca) {
           body: JSON.stringify({ workspaceId: res.workspaceId, path: res.path }),
         })
         orca.log(`dispatched ${request.lineId} (master 申报) → ${res.path}`)
+        let topicOrgId = ''
+        try {
+          const { topic } = await l.call(`/topic/${topicId}`)
+          topicOrgId = topic?.orgId || ''
+        } catch {}
+        await announce(
+          topicOrgId,
+          `派活完成：${request.lineId}`,
+          `${request.botName || request.botId}（${request.role}）已开始做 \`${request.lineId}\`：${request.spec.slice(0, 120)}`
+        ).catch(() => {})
         await orca.host.call('notifications.show', {
           title: 'Maestro',
           body: `master 申报的 ${request.lineId} 已派活 → ${request.botName || request.botId}`,
@@ -336,7 +410,10 @@ async function openTopic(orca, req) {
   const master = org.master
   if (!master) throw new Error('组织的 master bot 不在绑定表里，请重新绑定')
 
-  const projectId = master.projectId || org.orgId
+  const projectId = org.projectId || master.projectId || ''
+  if (!projectId) {
+    throw new Error(`组织「${org.name || org.orgId}」还没有默认仓库，先在面板选一个`)
+  }
   const agent = master.agent || org.agent || 'pi'
 
   const topicId = `topic-${Date.now().toString(36)}`
@@ -391,6 +468,15 @@ async function openTopic(orca, req) {
     )
     await writeFile(join(dir, '.gitignore'), '*\n').catch(() => {})
   }
+
+  // 关键节点播报到群（会唤醒 master，这是用户选的模式）
+  await announce(
+    org.orgId,
+    `话题已开：${goal.slice(0, 40)}`,
+    `新话题 \`${topicId}\` 已开，master 是你。目标：${goal}\n\n验收标准：\n${acceptance
+      .map((a, i) => `${i + 1}. ${a}`)
+      .join('\n')}\n\n请先 maestro_bots 看本组织成员，然后拆线并逐条 maestro_dispatch 申报。`
+  )
 
   return { topicId, orgId: org.orgId, workspaceId: ws.workspaceId, path: row?.path, master: master.botName || master.botId }
 }
@@ -486,60 +572,67 @@ export default async function activate(orca) {
     return { projects: res.projects.filter((p) => p.kind === 'git' && !p.hidden) }
   })
 
-  // 组织 + bot：真实 bot（orca bot list）与台账绑定合并，kind 由组织推导
+  // 组织 = 群组：群组成员来自 Orca，角色/默认仓库/master 来自台账
   orca.panels.handle('orgs.list', async () => {
     const l = await ledger()
-    const [{ bots: bindings, orgs }, realBots, roles, projects] = await Promise.all([
+    const [{ bots: bindings, orgs }, realBots, roles, projects, groups] = await Promise.all([
       l.call('/bots'),
       listOrcaBots(),
       listRoles(),
       orca.host.call('project.list', {}),
+      listGroups(),
     ])
 
-    const realById = new Map(realBots.map((b) => [b.botId, b]))
-    const allBots = realBots.map((b) => {
-      const bind = bindings.find((x) => x.botId === b.botId)
+    const bindOf = (botId) => bindings.find((b) => b.botId === botId)
+    const gitProjects = projects.projects.filter((p) => p.kind === 'git' && !p.hidden)
+
+    const rows = Object.values(groups).map((g) => {
+      const orgId = `group:${g.title}`
+      const o = orgs.find((x) => x.orgId === orgId) || {}
+      const members = g.members.map((m) => {
+        const bind = bindOf(m.botId)
+        return {
+          botId: m.botId,
+          botName: m.botName,
+          role: bind?.role || '',
+          bound: !!bind,
+          exists: true,
+        }
+      })
+      const master = members.find((m) => m.botId === o.masterBotId) || null
       return {
-        ...b,
-        orgId: bind?.orgId ?? '',
-        role: bind?.role ?? '',
-        purpose: bind?.purpose || b.purpose,
-        bound: !!bind,
-        exists: true,
+        orgId,
+        kind: 'group',
+        name: g.title,
+        projectId: o.projectId || '',
+        projectName: gitProjects.find((p) => p.id === o.projectId)?.name || '',
+        masterBotId: o.masterBotId || '',
+        agent: o.agent || 'pi',
+        master,
+        members,
+        workers: members.filter((m) => m.botId !== o.masterBotId),
+        projects: gitProjects.map((p) => ({ id: p.id, name: p.name })),
       }
     })
-    for (const bind of bindings) {
-      if (!realById.has(bind.botId)) {
-        allBots.push({
-          botId: bind.botId,
-          botName: bind.botName || bind.botId,
-          purpose: bind.purpose || '',
-          orgId: bind.orgId || '',
-          role: bind.role || '',
-          bound: true,
-          exists: false,
-        })
-      }
+
+    // 台账里有、Orca 里已消失的组织（提示用，别静默丢）
+    for (const o of orgs) {
+      if (rows.find((r) => r.orgId === o.orgId)) continue
+      rows.push({
+        orgId: o.orgId,
+        kind: 'ghost',
+        name: o.name || o.orgId,
+        projectId: o.projectId || '',
+        masterBotId: o.masterBotId || '',
+        agent: o.agent || 'pi',
+        master: null,
+        members: [],
+        workers: [],
+        projects: gitProjects.map((p) => ({ id: p.id, name: p.name })),
+      })
     }
 
-    const gitProjects = projects.projects.filter((p) => p.kind === 'git' && !p.hidden)
-    const orgRows = gitProjects.map((p) => {
-      // 同一个项目有两套 id（CLI 的 project list 给 github:owner/repo，host API 给裸 uuid），
-      // 所以对不上时按名字兜底，避免「明明配了 master 却显示无 master」
-      const o = orgs.find((x) => x.orgId === p.id) || orgs.find((x) => x.name === p.name)
-      const members = allBots.filter((b) => b.orgId === p.id)
-      return {
-        orgId: p.id,
-        name: o?.name || p.name,
-        projectName: p.name,
-        masterBotId: o?.masterBotId || '',
-        agent: o?.agent || 'pi',
-        master: members.find((b) => b.botId === o?.masterBotId) || null,
-        workers: members.filter((b) => b.botId !== o?.masterBotId),
-      }
-    })
-
-    return { orgs: orgRows, bots: allBots, roles }
+    return { orgs: rows, bots: realBots, roles }
   })
 
   // 设组织的 master（一个组织一个，重设即替换；未绑定的 bot 由台账自动补绑）
@@ -557,22 +650,69 @@ export default async function activate(orca) {
     })
   })
 
+  // 给组织设默认仓库（群组本身没有仓库，worktree 建在这个项目里）
+  orca.panels.handle('orgs.setProject', async ({ orgId, name, projectId, agent }) => {
+    const l = await ledger()
+    const { orgs } = await l.call('/orgs')
+    const cur = orgs.find((o) => o.orgId === orgId) || {}
+    return await l.call('/org', {
+      method: 'POST',
+      body: JSON.stringify({
+        orgId,
+        name: name || cur.name || String(orgId).replace(/^group:/, ''),
+        masterBotId: cur.masterBotId || '',
+        projectId: projectId || '',
+        agent: agent || cur.agent || 'pi',
+      }),
+    })
+  })
+
   // 把 bot 加进组织并规定角色（除 master 外都是 worker）
-  orca.panels.handle('orgs.addWorker', async ({ orgId, botId, role }) => {
+  orca.panels.handle('orgs.addWorker', async ({ orgId, botId, botName, role }) => {
+    if (!botId) throw Object.assign(new Error('先选一个 bot'), { code: 'invalid_params' })
+    if (!role) throw Object.assign(new Error('先选角色'), { code: 'invalid_params' })
+
     const l = await ledger()
     const { bots, orgs } = await l.call('/bots')
-    const bot = bots.find((b) => b.botId === botId)
     const org = orgs.find((o) => o.orgId === orgId)
-    if (org?.masterBotId === botId) throw new Error('它已经是这个组织的 master 了')
+    if (org?.masterBotId === botId) throw Object.assign(new Error('它已经是这个组织的 master 了'), { code: 'conflict' })
+
+    // 名字优先取面板传来的，其次查 Orca 真实 bot 列表，最后退回 id
+    let name = botName || bots.find((b) => b.botId === botId)?.botName || ''
+    if (!name) {
+      const real = await listOrcaBots()
+      name = real.find((b) => b.botId === botId)?.botName || botId
+    }
+
     await l.call('/bot', {
       method: 'POST',
       body: JSON.stringify({
         botId,
-        botName: bot?.botName || '',
+        botName: name,
         orgId,
         role,
-        purpose: bot?.purpose || '',
+        purpose: bots.find((b) => b.botId === botId)?.purpose || '',
         agent: org?.agent || 'pi',
+      }),
+    })
+    return { ok: true, botName: name }
+  })
+
+  // 给群组里的成员绑角色（成员资格由 Orca 群组决定，这里只定角色）
+  orca.panels.handle('orgs.setRole', async ({ orgId, botId, botName, role }) => {
+    const l = await ledger()
+    const { bots, orgs } = await l.call('/bots')
+    const org = orgs.find((o) => o.orgId === orgId) || {}
+    const bot = bots.find((b) => b.botId === botId)
+    await l.call('/bot', {
+      method: 'POST',
+      body: JSON.stringify({
+        botId,
+        botName: botName || bot?.botName || '',
+        orgId,
+        role: role || '',
+        purpose: bot?.purpose || '',
+        agent: org.agent || 'pi',
       }),
     })
     return { ok: true }
@@ -701,7 +841,8 @@ export default async function activate(orca) {
       throw Object.assign(new Error(`组织「${org.name || org.orgId}」还没有 master`), { code: 'invalid_params' })
     }
     const master = org.master
-    const projectId = master.projectId || org.orgId
+    const projectId = org.projectId || master.projectId || ''
+    if (!projectId) throw Object.assign(new Error(`组织「${org.name || org.orgId}」还没有默认仓库`), { code: 'invalid_params' })
     const useAgent = master.agent || agent || org.agent || 'pi'
 
     const { masterToken } = await l.call(`/topic/${topicId}/master-token`, { method: 'POST', body: '{}' })
@@ -781,8 +922,10 @@ export default async function activate(orca) {
           body: `${lineId} 已打回 ${res.rejectCount} 次，需要你决定`,
         })
       }
+      await announce(topicId, `打回：${lineId}（第 ${res.rejectCount} 次）`, reason).catch(() => {})
       return { ok: true, ...res }
     }
+    const topic = await l.call(`/topic/${topicId}`).catch(() => null)
     const res = await l.call(`/topic/${topicId}/line/${lineId}/accept`, {
       method: 'POST',
       body: JSON.stringify({
@@ -790,6 +933,11 @@ export default async function activate(orca) {
         watcherVerdict: watcherVerdict || 'pass',
       }),
     })
+    await announce(
+      topic?.topic?.orgId || '',
+      `验收通过：${lineId}${res.allAccepted ? '（话题完成）' : ''}`,
+      reason
+    ).catch(() => {})
     return { ok: true, ...res }
   })
 

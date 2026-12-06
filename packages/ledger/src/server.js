@@ -490,6 +490,7 @@ async function createServer(ledgerDir = LEDGER_DIR) {
       name: z.string().default(''),
       masterBotId: z.string().default(''),
       masterBotName: z.string().default(''),
+      projectId: z.string().default(''),
       agent: z.string().default('pi'),
     })
     const org = OrgSchema.parse(request.body)
@@ -520,6 +521,7 @@ async function createServer(ledgerDir = LEDGER_DIR) {
       orgId: org.orgId,
       name: org.name,
       masterBotId: org.masterBotId,
+      projectId: org.projectId,
       agent: org.agent,
     })
     await store.appendBotLedger(
