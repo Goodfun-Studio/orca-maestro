@@ -114,20 +114,43 @@ async function startLedgerProcess() {
   const status = await ledgerStatus()
   if (status.running) return { ...status, alreadyRunning: true }
 
-  const serverPath = fileURLToPath(new URL('../../ledger/src/server.js', import.meta.url))
-  const child = spawn(process.execPath, [serverPath], {
-    detached: true,
-    stdio: 'ignore',
-    env: { ...process.env },
-  })
-  child.unref()
+  // 优先用全局 CLI（插件装在 ~/Library/... 下，源码目录不在快照里）
+  const candidates = [
+    { bin: process.env.ORCA_LEDGER_BIN || 'orca-ledger', args: ['start'] },
+    {
+      // 开发时：插件目录旁边就是 ledger 包
+      bin: process.execPath,
+      args: [fileURLToPath(new URL('../../ledger/src/server.js', import.meta.url))],
+    },
+  ]
 
-  for (let i = 0; i < 20; i++) {
-    await new Promise((r) => setTimeout(r, 300))
-    const check = await ledgerStatus()
-    if (check.running) return check
+  const tried = []
+  for (const { bin, args } of candidates) {
+    try {
+      const child = spawn(bin, args, {
+        detached: true,
+        stdio: 'ignore',
+        env: { ...process.env },
+      })
+      child.on('error', () => {})
+      child.unref()
+    } catch (err) {
+      tried.push(`${bin}: ${err.message}`)
+      continue
+    }
+
+    // CLI 只是转手拉起守护进程，等端口文件 + /health 就绪
+    for (let i = 0; i < 40; i++) {
+      await new Promise((r) => setTimeout(r, 300))
+      const check = await ledgerStatus()
+      if (check.running) return check
+    }
+    tried.push(`${bin}: 12 秒内未就绪`)
   }
-  throw new Error('启动超时（3 秒内未就绪）')
+
+  throw new Error(
+    `起不来。先装一次：npm i -g <repo>/packages/ledger（或用 npm link），确认 shell 里 \`orca-ledger status\` 可用。\n尝试过：\n${tried.join('\n')}`
+  )
 }
 
 // ============================================================

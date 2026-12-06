@@ -31,9 +31,14 @@ Orca 插件：把"派活 → 干完 → 验收 → 打回"这套治理流程做�
 ## 安装
 
 ```bash
-# 1. 装依赖并启动台账
+# 1. 装依赖
 cd orca-maestro-mono && npm install
-npm run ledger:start && npm run ledger:status
+
+# 2. 把台账装成全局命令（面板的「启动」按钮依赖它）
+#    插件装在 ~/Library/... 的快照里，够不到源码目录，所以必须走全局 bin
+npm link -w packages/ledger      # 或 npm i -g ./packages/ledger
+which orca-ledger                # 确认在 PATH 上
+orca-ledger start && orca-ledger status
 
 # 2. 装插件（会要求授权，--approve 用报错里给的指纹）
 orca plugin install packages/plugin --json

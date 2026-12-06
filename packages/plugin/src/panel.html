@@ -194,7 +194,9 @@ async function refreshOrgs() {
     renderOrgs()
     renderOrgSelects()
   } catch (e) {
-    $('orgList').textContent = '读取失败：' + e.message
+    $('orgList').textContent = /fetch failed/i.test(e.message)
+      ? 'Ledger 未启动（点上面的「启动」）'
+      : '读取失败：' + e.message
   }
 }
 
@@ -282,10 +284,17 @@ async function loadTemplates() {
   try {
     const res = await req('bots.templates')
     botTemplates = res?.templates || []
+    if (!botTemplates.length) return
+    if (($('bMsg').textContent || '').startsWith('模板加载失败')) {
+      $('bMsg').textContent = ''
+      $('bMsg').className = ''
+    }
     $('bTemplate').innerHTML = botTemplates
       .map((t) => `<option value="${t.id}">${esc(t.label)}</option>`).join('')
     applyTemplate()
-  } catch {}
+  } catch (e) {
+    msg($('bMsg'), '模板加载失败：' + e.message)
+  }
 }
 
 function applyTemplate() {
@@ -464,7 +473,10 @@ async function refreshAll() {
 refreshLedger()
 loadTemplates()
 setInterval(refreshLedger, 5000)
-setInterval(() => { refreshOrgs(); refreshBoard(); refreshQueue() }, 8000)
+setInterval(() => {
+  if (!botTemplates.length) loadTemplates()
+  refreshOrgs(); refreshBoard(); refreshQueue()
+}, 8000)
 </script>
 </body>
 </html>
