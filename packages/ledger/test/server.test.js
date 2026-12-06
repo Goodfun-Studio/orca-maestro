@@ -365,3 +365,72 @@ test('master 只能申报，插件 worker 领走执行', async (t) => {
   })
   assert.equal(forbidden.status, 401)
 })
+
+test('一个组织只能有一个 master，话题归属组织', async (t) => {
+  const tempDir = await mkdtemp(join(tmpdir(), 'ledger-test-'))
+  t.after(async () => { await rm(tempDir, { recursive: true, force: true }) })
+
+  const fastify = await createServer(tempDir)
+  await fastify.listen({ port: 0, host: '127.0.0.1' })
+  t.after(async () => { await fastify.close() })
+
+  const base = `http://127.0.0.1:${fastify.server.address().port}`
+  const token = (await readFile(join(tempDir, 'token'), 'utf-8')).trim()
+  const H = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+
+  // 两个 bot
+  for (const [id, name] of [['bot-m', 'Master 一'], ['bot-w', 'Worker 一']]) {
+    await fetch(`${base}/bot`, {
+      method: 'POST', headers: H,
+      body: JSON.stringify({ botId: id, botName: name, orgId: 'org-1', role: 'x' }),
+    })
+  }
+
+  // 设组织 master
+  const setMaster = await fetch(`${base}/org`, {
+    method: 'POST', headers: H,
+    body: JSON.stringify({ orgId: 'org-1', name: '演示组织', masterBotId: 'bot-m', agent: 'pi' }),
+  })
+  assert.equal(setMaster.status, 200)
+
+  // kind 由组织推导
+  let bots = (await (await fetch(`${base}/bots`, { headers: H })).json()).bots
+  assert.equal(bots.find((b) => b.botId === 'bot-m').kind, 'master')
+  assert.equal(bots.find((b) => b.botId === 'bot-w').kind, 'worker')
+
+  // 同一个 bot 不能当两个组织的 master
+  const conflict = await fetch(`${base}/org`, {
+    method: 'POST', headers: H,
+    body: JSON.stringify({ orgId: 'org-2', masterBotId: 'bot-m' }),
+  })
+  assert.equal(conflict.status, 409)
+
+  // 老组织重设 master = 替换（组织仍只有一个 master）
+  await fetch(`${base}/org`, {
+    method: 'POST', headers: H,
+    body: JSON.stringify({ orgId: 'org-1', masterBotId: 'bot-w' }),
+  })
+  const orgs = (await (await fetch(`${base}/orgs`, { headers: H })).json()).orgs
+  const org1 = orgs.find((o) => o.orgId === 'org-1')
+  assert.equal(org1.masterBotId, 'bot-w')
+  assert.equal(org1.master.botId, 'bot-w')
+  assert.equal(org1.workers.length, 1) // bot-m 变回 worker
+
+  // 未绑定的 bot 不能当 master
+  const ghost = await fetch(`${base}/org`, {
+    method: 'POST', headers: H,
+    body: JSON.stringify({ orgId: 'org-3', masterBotId: 'nope' }),
+  })
+  assert.equal(ghost.status, 404)
+
+  // 话题带 orgId
+  await fetch(`${base}/topic`, {
+    method: 'POST', headers: H,
+    body: JSON.stringify({
+      id: 'topic-org', goal: 'g', boundaries: '', acceptance: ['a'],
+      status: 'running', createdAt: Date.now(), orgId: 'org-1',
+    }),
+  })
+  const topic = (await (await fetch(`${base}/topic/topic-org`, { headers: H })).json()).topic
+  assert.equal(topic.orgId, 'org-1')
+})

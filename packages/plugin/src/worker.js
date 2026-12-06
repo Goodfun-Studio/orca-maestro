@@ -286,34 +286,32 @@ async function firstGitProject(orca) {
   return res.projects.find((p) => p.kind === 'git' && !p.hidden) || null
 }
 
-/** 开题 + 起 master：校验 → 建话题 → 建 master worktree → 写 master.json → 拉 agent */
+/** 开题 + 起 master：话题属于组织，master 由组织决定（一个组织只能有一个） */
 async function openTopic(orca, req) {
   const goal = String(req.goal || '').trim()
   const acceptance = (req.acceptance || []).map((a) => String(a).trim()).filter(Boolean)
   if (!goal) throw new Error('goal 不能为空')
   if (!acceptance.length) throw new Error('验收标准不能为空')
-  if (!req.masterBotId) throw new Error('必须指定一个 master bot')
+  if (!req.orgId) throw new Error('必须指定组织（orgId）')
 
   const l = await ledger()
-  const { bots } = await l.call('/bots')
-  const master = bots.find((b) => b.botId === req.masterBotId)
-  if (!master) throw new Error(`未绑定的 bot：${req.masterBotId}`)
-  if (master.kind !== 'master') throw new Error(`${master.botName || master.botId} 不是 master（当前 ${master.kind || '未绑定'}）`)
+  const { orgs } = await l.call('/orgs')
+  const org = orgs.find((o) => o.orgId === req.orgId)
+  if (!org) throw new Error(`组织未配置：${req.orgId}（先在面板把它绑上 master）`)
+  if (!org.masterBotId) throw new Error(`组织「${org.name || org.orgId}」还没有 master`)
 
-  // 项目：优先 master 绑定的项目，否则用第一个未隐藏的 git 项目
-  let projectId = master.projectId
-  if (!projectId) {
-    const p = await firstGitProject(orca)
-    if (!p) throw new Error('没有可用的 git 项目')
-    projectId = p.id
-  }
-  const agent = master.agent || req.agent || 'pi'
+  const master = org.master
+  if (!master) throw new Error('组织的 master bot 不在绑定表里，请重新绑定')
+
+  const projectId = master.projectId || org.orgId
+  const agent = master.agent || org.agent || 'pi'
 
   const topicId = `topic-${Date.now().toString(36)}`
   await l.call('/topic', {
     method: 'POST',
     body: JSON.stringify({
       id: topicId,
+      orgId: org.orgId,
       goal,
       boundaries: String(req.boundaries || ''),
       acceptance,
@@ -331,12 +329,12 @@ async function openTopic(orca, req) {
 
   const prompt = [
     soul,
-    `## 话题\n\n- topicId: \`${topicId}\`\n- 目标：${goal}`,
+    `## 话题\n\n- topicId: \`${topicId}\`\n- 组织：${org.name || org.orgId}\n- 目标：${goal}`,
     req.boundaries ? `- 边界：${req.boundaries}` : '',
     `- 验收标准：\n${acceptance.map((a, i) => `  ${i + 1}. ${a}`).join('\n')}`,
     '',
     '## 你要做的事',
-    '先 `maestro_bots` 看有哪些 worker，然后拆线、逐条 `maestro_dispatch` 申报。',
+    '先 `maestro_bots` 看本组织有哪些 worker，然后拆线、逐条 `maestro_dispatch` 申报。',
     '申报只是排队，插件会建 worktree 并拉起 worker。拆完就结束本轮。',
   ].filter(Boolean).join('\n')
 
@@ -355,13 +353,13 @@ async function openTopic(orca, req) {
     await copyFile(fileURLToPath(new URL('./mcp-server.js', import.meta.url)), join(dir, 'mcp-server.js'))
     await writeFile(
       join(dir, 'master.json'),
-      JSON.stringify({ topicId, masterToken, agent, projectId }, null, 2),
+      JSON.stringify({ topicId, masterToken, agent, projectId, orgId: org.orgId }, null, 2),
       { mode: 0o600 }
     )
     await writeFile(join(dir, '.gitignore'), '*\n').catch(() => {})
   }
 
-  return { topicId, workspaceId: ws.workspaceId, path: row?.path, master: master.botName || master.botId }
+  return { topicId, orgId: org.orgId, workspaceId: ws.workspaceId, path: row?.path, master: master.botName || master.botId }
 }
 
 async function processInbox(orca) {
@@ -455,58 +453,121 @@ export default async function activate(orca) {
     return { projects: res.projects.filter((p) => p.kind === 'git' && !p.hidden) }
   })
 
-  // Bot：Orca 真实 bot + 台账绑定（kind/role）合并后给面板
-  orca.panels.handle('bots.list', async () => {
+  // 组织 + bot：真实 bot（orca bot list）与台账绑定合并，kind 由组织推导
+  orca.panels.handle('orgs.list', async () => {
     const l = await ledger()
-    const [{ bots: bindings }, realBots, roles] = await Promise.all([
+    const [{ bots: bindings, orgs }, realBots, roles, projects] = await Promise.all([
       l.call('/bots'),
       listOrcaBots(),
       listRoles(),
+      orca.host.call('project.list', {}),
     ])
-    const byId = new Map(realBots.map((b) => [b.botId, b]))
-    // 真实 bot 优先，台账里多出来的（还没创建/已删除的绑定）标 pending
-    const merged = realBots.map((b) => {
+
+    const realById = new Map(realBots.map((b) => [b.botId, b]))
+    const allBots = realBots.map((b) => {
       const bind = bindings.find((x) => x.botId === b.botId)
-      return { ...b, kind: bind?.kind ?? '', role: bind?.role ?? '', bound: !!bind }
+      return {
+        ...b,
+        orgId: bind?.orgId ?? '',
+        role: bind?.role ?? '',
+        purpose: bind?.purpose || b.purpose,
+        bound: !!bind,
+        exists: true,
+      }
     })
     for (const bind of bindings) {
-      if (!byId.has(bind.botId)) {
-        merged.push({
+      if (!realById.has(bind.botId)) {
+        allBots.push({
           botId: bind.botId,
           botName: bind.botName || bind.botId,
           purpose: bind.purpose || '',
-          kind: bind.kind,
-          role: bind.role,
+          orgId: bind.orgId || '',
+          role: bind.role || '',
           bound: true,
           exists: false,
         })
       }
     }
-    return { bots: merged, roles }
-  })
 
-  // 绑定：给一个 bot 规定 kind（master/worker）和 role
-  orca.panels.handle('bots.bind', async ({ botId, botName, kind, role, purpose }) => {
-    const l = await ledger()
-    return await l.call('/bot', {
-      method: 'POST',
-      body: JSON.stringify({ botId, botName: botName || '', kind, role, purpose: purpose || '' }),
+    const gitProjects = projects.projects.filter((p) => p.kind === 'git' && !p.hidden)
+    const orgRows = gitProjects.map((p) => {
+      const o = orgs.find((x) => x.orgId === p.id)
+      const members = allBots.filter((b) => b.orgId === p.id)
+      return {
+        orgId: p.id,
+        name: o?.name || p.name,
+        projectName: p.name,
+        masterBotId: o?.masterBotId || '',
+        agent: o?.agent || 'pi',
+        master: members.find((b) => b.botId === o?.masterBotId) || null,
+        workers: members.filter((b) => b.botId !== o?.masterBotId),
+      }
     })
+
+    return { orgs: orgRows, bots: allBots, roles }
   })
 
-  orca.panels.handle('bots.unbind', async ({ botId }) => {
+  // 设组织的 master（一个组织一个，重设即替换）
+  orca.panels.handle('orgs.setMaster', async ({ orgId, name, masterBotId, agent }) => {
     const l = await ledger()
-    return await l.call(`/bot/${encodeURIComponent(botId)}`, { method: 'DELETE' })
+    const res = await l.call('/org', {
+      method: 'POST',
+      body: JSON.stringify({ orgId, name: name || '', masterBotId, agent: agent || 'pi' }),
+    })
+    if (masterBotId) {
+      const { bots } = await l.call('/bots')
+      const bot = bots.find((b) => b.botId === masterBotId)
+      await l.call('/bot', {
+        method: 'POST',
+        body: JSON.stringify({
+          botId: masterBotId,
+          botName: bot?.botName || '',
+          orgId,
+          role: bot?.role || 'master',
+          purpose: bot?.purpose || '',
+          agent: agent || 'pi',
+        }),
+      })
+    }
+    return res
   })
 
-  // 提议新 bot（Orca 规定只能提议，由你在 Orca 里点“创建”）
-  orca.panels.handle('bots.propose', async ({ name, purpose, agent, template }) => {
-    const args = ['bot', 'create', '--offer', '--name', name, '--purpose', purpose]
-    if (agent) args.push('--agent', agent)
-    if (template) args.push('--template', template)
-    args.push('--json')
-    const res = await orcaCli(args)
-    return res?.result ?? res
+  // 把 bot 加进组织并规定角色（除 master 外都是 worker）
+  orca.panels.handle('orgs.addWorker', async ({ orgId, botId, role }) => {
+    const l = await ledger()
+    const { bots, orgs } = await l.call('/bots')
+    const bot = bots.find((b) => b.botId === botId)
+    const org = orgs.find((o) => o.orgId === orgId)
+    if (org?.masterBotId === botId) throw new Error('它已经是这个组织的 master 了')
+    await l.call('/bot', {
+      method: 'POST',
+      body: JSON.stringify({
+        botId,
+        botName: bot?.botName || '',
+        orgId,
+        role,
+        purpose: bot?.purpose || '',
+        agent: org?.agent || 'pi',
+      }),
+    })
+    return { ok: true }
+  })
+
+  orca.panels.handle('orgs.removeWorker', async ({ botId }) => {
+    const l = await ledger()
+    const { bots } = await l.call('/bots')
+    const bot = bots.find((b) => b.botId === botId)
+    await l.call('/bot', {
+      method: 'POST',
+      body: JSON.stringify({
+        botId,
+        botName: bot?.botName || '',
+        orgId: '',
+        role: bot?.role || '',
+        purpose: bot?.purpose || '',
+      }),
+    })
+    return { ok: true }
   })
 
   // 话题
@@ -522,13 +583,14 @@ export default async function activate(orca) {
     return { topics: rows }
   })
 
-  orca.panels.handle('topics.create', async ({ goal, boundaries, acceptance }) => {
+  orca.panels.handle('topics.create', async ({ orgId, goal, boundaries, acceptance }) => {
     const l = await ledger()
     const topicId = `topic-${Date.now()}`
     await l.call('/topic', {
       method: 'POST',
       body: JSON.stringify({
         id: topicId,
+        orgId: orgId || '',
         goal,
         boundaries: boundaries || '',
         acceptance: acceptance.filter(Boolean),
@@ -539,14 +601,20 @@ export default async function activate(orca) {
     return { topicId }
   })
 
-  // 启动 master：给它建一个 worktree，prompt 里带三要素 + 申报纪律
-  orca.panels.handle('master.launch', async ({ projectId, topicId, agent }) => {
+  // 启动 master：按组织解析 master bot，建 worktree 并注入三要素
+  orca.panels.handle('master.launch', async ({ orgId, topicId, agent }) => {
     const l = await ledger()
-    const { topic } = await l.call(`/topic/${topicId}`)
-    const { masterToken } = await l.call(`/topic/${topicId}/master-token`, {
-      method: 'POST',
-      body: '{}',
-    })
+    const [{ topic }, { orgs }] = await Promise.all([l.call(`/topic/${topicId}`), l.call('/orgs')])
+    const org = orgs.find((o) => o.orgId === (orgId || topic.orgId))
+    if (!org) throw Object.assign(new Error(`组织未配置：${orgId || topic.orgId}`), { code: 'invalid_params' })
+    if (!org.masterBotId || !org.master) {
+      throw Object.assign(new Error(`组织「${org.name || org.orgId}」还没有 master`), { code: 'invalid_params' })
+    }
+    const master = org.master
+    const projectId = master.projectId || org.orgId
+    const useAgent = master.agent || agent || org.agent || 'pi'
+
+    const { masterToken } = await l.call(`/topic/${topicId}/master-token`, { method: 'POST', body: '{}' })
 
     let soul = ''
     try {
@@ -555,19 +623,18 @@ export default async function activate(orca) {
 
     const prompt = [
       soul,
-      `## 话题\n\n- topicId: \`${topicId}\`\n- 目标：${topic.goal}`,
+      `## 话题\n\n- topicId: \`${topicId}\`\n- 组织：${org.name || org.orgId}\n- 目标：${topic.goal}`,
       topic.boundaries ? `- 边界：${topic.boundaries}` : '',
       `- 验收标准：\n${topic.acceptance.map((a, i) => `  ${i + 1}. ${a}`).join('\n')}`,
       '',
       '## 你要做的事',
-      '拆线，然后用 MCP 工具 `maestro_dispatch` 逐条申报。申报只是排队，插件会替你建 worktree 并拉起 worker。',
-      '申报前先用 `maestro_bots` 查有哪些 worker bot 可派。',
+      '先 `maestro_bots` 看本组织有哪些 worker，然后拆线、逐条 `maestro_dispatch` 申报。',
     ].filter(Boolean).join('\n')
 
     const ws = await orca.host.call('workspace.create', {
       projectId,
       name: `${topicId}/master`,
-      agent,
+      agent: useAgent,
       prompt,
     })
 
@@ -579,13 +646,13 @@ export default async function activate(orca) {
       await copyFile(fileURLToPath(new URL('./mcp-server.js', import.meta.url)), join(dir, 'mcp-server.js'))
       await writeFile(
         join(dir, 'master.json'),
-        JSON.stringify({ topicId, masterToken, agent, projectId }, null, 2),
+        JSON.stringify({ topicId, masterToken, agent: useAgent, projectId, orgId: org.orgId }, null, 2),
         { mode: 0o600 }
       )
       await writeFile(join(dir, '.gitignore'), '*\n').catch(() => {})
     }
 
-    return { ok: true, workspaceId: ws.workspaceId, path: row?.path }
+    return { ok: true, workspaceId: ws.workspaceId, path: row?.path, master: master.botName || master.botId }
   })
 
   // 队列状态（面板展示用）

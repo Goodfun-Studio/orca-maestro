@@ -69,24 +69,24 @@ async function ledgerPost(path, body, token) {
 
 const SESSION_TOOLS = [
   {
-    name: 'maestro_masters',
+    name: 'maestro_orgs',
     description:
-      '列出可担任 master 的 bot（名字、职责、绑定角色）。开题前先看，把选择给用户确认。',
+      '列出组织（Orca 里的项目）及其 master 和 worker。开题前先看，把「在哪个组织开、交给哪个 master」告诉用户确认。',
     inputSchema: { type: 'object', properties: {} },
   },
   {
     name: 'maestro_open_topic',
     description:
-      '把一个聊明白的话题交给指定 master 并开题。必须先在对话里与用户确认用哪个 master，以及目标/边界/验收标准。',
+      '在一个组织里开题并交给该组织的 master。必须先在对话里与用户确认组织、以及目标/边界/验收标准。',
     inputSchema: {
       type: 'object',
       properties: {
-        masterBotId: { type: 'string', minLength: 1 },
+        orgId: { type: 'string', minLength: 1 },
         goal: { type: 'string', minLength: 1 },
         boundaries: { type: 'string' },
         acceptance: { type: 'array', items: { type: 'string' } },
       },
-      required: ['masterBotId', 'goal', 'acceptance'],
+      required: ['orgId', 'goal', 'acceptance'],
     },
   },
   {
@@ -141,6 +141,10 @@ async function readJSONFile(p) {
   } catch {
     return null
   }
+}
+
+async function readOrgs() {
+  return (await readJSONFile(join(LEDGER_DIR, 'orgs.json'))) || []
 }
 
 async function readBots() {
@@ -284,36 +288,38 @@ async function callTool(name, args = {}) {
       return { ok: true, subLineId, message: '已在话题下登记子线，等待 Master 派活' }
     }
 
-    case 'maestro_masters': {
-      const bots = await readBots()
-      const masters = bots.filter((b) => b.kind === 'master')
+    case 'maestro_orgs': {
+      const [bots, orgs] = await Promise.all([readBots(), readOrgs()])
+      const rows = orgs.map((o) => ({
+        orgId: o.orgId,
+        name: o.name || o.orgId,
+        master: (() => {
+          const m = bots.find((b) => b.botId === o.masterBotId)
+          return m ? { botId: m.botId, botName: m.botName, role: m.role } : null
+        })(),
+        workers: bots
+          .filter((b) => b.orgId === o.orgId && b.botId !== o.masterBotId)
+          .map((b) => ({ botId: b.botId, botName: b.botName, role: b.role })),
+      }))
       return {
-        masters: masters.map((b) => ({
-          botId: b.botId,
-          botName: b.botName,
-          role: b.role,
-          purpose: b.purpose,
-          projectId: b.projectId || '',
-        })),
-        note: masters.length
-          ? '把选择与理由给用户确认，确认后再调用 maestro_open_topic'
-          : '还没有绑定任何 master。请让用户在 Maestro 面板把某个 bot 的 kind 设为 master。',
+        orgs: rows,
+        note: rows.some((r) => r.master)
+          ? '把「在哪个组织开、交给哪个 master」给用户确认，确认后再调 maestro_open_topic'
+          : '没有任何组织绑定了 master。请让用户在 Maestro 面板为某个组织指定 master。',
       }
     }
 
     case 'maestro_open_topic': {
       if (ctx.kind !== 'session') throw new Error('只有普通会话能开题（master/worker 请用各自工具）')
-      const { masterBotId, goal, boundaries, acceptance } = args
+      const { orgId, goal, boundaries, acceptance } = args
       const acc = (acceptance || []).map((a) => String(a).trim()).filter(Boolean)
       if (!acc.length) throw new Error('验收标准不能为空')
-      const bots = await readBots()
-      const master = bots.find((b) => b.botId === masterBotId)
-      if (!master) throw new Error(`未绑定的 bot：${masterBotId}`)
-      if (master.kind !== 'master') {
-        throw new Error(`${master.botName || masterBotId} 当前不是 master，先让用户在面板改 kind`)
-      }
+      const orgs = await readOrgs()
+      const org = orgs.find((o) => o.orgId === orgId)
+      if (!org) throw new Error(`组织未配置：${orgId}`)
+      if (!org.masterBotId) throw new Error(`组织「${org.name || orgId}」还没有 master`)
       const out = await deliverOpenTopic({
-        masterBotId,
+        orgId,
         goal: String(goal).trim(),
         boundaries: String(boundaries || ''),
         acceptance: acc,
@@ -359,10 +365,11 @@ async function callTool(name, args = {}) {
       )
       if (!res.ok) throw new Error(`读取 bot 清单失败：${res.status}`)
       const { bots } = await res.json()
-      // 只给 master 看能派的对象
+      // 只能派给本组织的 worker
       return {
+        orgId: ctx.orgId,
         bots: bots
-          .filter((b) => b.kind === 'worker' && b.exists !== false)
+          .filter((b) => b.orgId === ctx.orgId && b.kind === 'worker')
           .map((b) => ({ botId: b.botId, botName: b.botName, role: b.role, purpose: b.purpose })),
       }
     }

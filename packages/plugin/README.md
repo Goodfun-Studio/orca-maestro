@@ -11,7 +11,10 @@ Orca 插件：把"派活 → 干完 → 验收 → 打回"这套治理流程做�
 在真机（Orca 1.4.291 / macOS / agent = pi）上端到端跑通过：
 
 ```
-面板派活
+普通会话聊出话题 → 组织里唯一 master 执行 → worker 干活 → 面板验收
+```
+
+历史上手工派活（`line.dispatch`）仍保留，用于补派单条；正常路径是 master 申报。
   → 建独立 worktree（分支 IvyWooo/topic-demo/line-xxx）
   → 写 .orca-maestro/{line.json, mcp-server.js}
   → 拉起 agent，prompt 里带任务 + 验收标准 + 回报纪律
@@ -51,28 +54,32 @@ orca plugin open local.maestro --panel board
 ### 1. Ledger
 绿点=运行中（显示端口），红点=未运行。「启动/停止」直接控制守护进程，5 秒轮询。
 
-### 2. Bots
+### 2. 组织（项目 = 组织）
 
-面板里的"身份"是 **Orca 里的真实 bot**，不是角色。角色（persona）只是挂在 bot 上的一个属性。
+Orca 里的一个 git 项目就是一个**组织**。组织只有两种成员：
 
-- 列表来自 `orca bot list`，显示 bot 名 + 它在 Orca 里的职责（specialty）+ 绑定状态
-- 每个 bot 右侧两个下拉：
-  - **kind**：`master` / `worker`（派活下拉只列已绑定为 worker 的 bot）
-  - **role**：对应 `roles/<role>.md`，派活时把这份人格注入 prompt
-- 「提议 bot」：填名字 + 职责（写进它 SOUL.md 首行）+ agent，提交后 **Orca 会给你一张卡片，
-  你点"创建"才真的建**。Orca 不允许程序静默造 bot，这条限制我们不改。
-- 「解绑」只删台账里的绑定，不动 Orca 里的 bot
+- **1 个 master**（唯一，只能有一个；重设即替换）
+- **N 个 worker**（除 master 外，全是 worker）
 
-内置角色：
+面板上每个组织一行：
+
+- `master` 下拉：从 Orca 的真实 bot 里选（`orca bot list` 的来源），旁边选 agent
+- 没有 master 的组织会标红 `无 master`，这种组织开出来的话题拉不起 master
+- `worker` 列表：每个 worker 一行，显示绑定角色，可「移除」
+- 加 worker：选 bot + 选角色 → 「加入」
+
+> bot 必须在 Orca 里先存在。用「提议 bot」创建——Orca 会给你一张卡片，你点"创建"它才真的建，
+> 然后回来把它绑进组织。程序不能静默造 bot，这条限制我们不绕。
+
+内置角色（`roles/*.md`，放新文件面板自动识别）：
 
 | role | 用途 |
 |---|---|
+| `master` | 拆线、申报、验收；不改代码 |
 | `frontend-dev` | 前端实现，强调测试覆盖与可验证证据 |
 | `backend-dev` | 接口/数据/迁移，强调错误可分辨与回滚 |
-| `code-reviewer` | 只评不改，意见必须落到 file:line 并说明理由 |
+| `code-reviewer` | 只评不改，意见落到 file:line |
 | `tester` | 产出证据而非结论，跳过/超时的用例不算通过 |
-
-新增角色：直接往 `roles/` 放一个 `<role>.md`，面板会自动出现。
 
 ### 3. 新建话题
 - **目标**：一句话

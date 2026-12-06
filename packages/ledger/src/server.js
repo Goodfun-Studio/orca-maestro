@@ -18,6 +18,7 @@ const TopicSchema = z.object({
   boundaries: z.string(),
   acceptance: z.array(z.string().min(1)).min(1), // 空数组被拒
   channel: z.array(z.string()).optional(),
+  orgId: z.string().optional(),
   status: z.enum(['running', 'done']),
   createdAt: z.number(),
 })
@@ -213,6 +214,25 @@ class Store {
     const validated = LedgerEntrySchema.parse(entry)
     const path = join(this.topicDir(topicId), 'ledger.ndjson')
     await this.appendNDJSON(path, validated)
+  }
+
+  // 组织（Orca 里的一个项目/频道 = 一个组织，只能有一个 master）
+  async getOrgs() {
+    const data = await this.readJSON(join(this.ledgerDir, 'orgs.json'))
+    return Array.isArray(data) ? data : []
+  }
+
+  async registerOrg(org) {
+    const orgs = await this.getOrgs()
+    const i = orgs.findIndex((o) => o.orgId === org.orgId)
+    if (i >= 0) orgs[i] = { ...orgs[i], ...org }
+    else orgs.push(org)
+    await this.writeJSON(join(this.ledgerDir, 'orgs.json'), orgs)
+  }
+
+  async unregisterOrg(orgId) {
+    const orgs = await this.getOrgs()
+    await this.writeJSON(join(this.ledgerDir, 'orgs.json'), orgs.filter((o) => o.orgId !== orgId))
   }
 
   // Bot 管理（bot 是身份，角色只是挂在 bot 上的属性）
@@ -451,15 +471,73 @@ async function createServer(ledgerDir = LEDGER_DIR) {
     })
   }
 
-  // GET /bots — bot 清单（bot 为身份，role/kind 是挂在它上面的属性）
-  fastify.get('/bots', async () => ({ bots: await store.getBots() }))
+  // GET /orgs — 组织清单（含 master 与 worker 归属）
+  fastify.get('/orgs', async () => {
+    const [orgs, bots] = await Promise.all([store.getOrgs(), store.getBots()])
+    return {
+      orgs: orgs.map((o) => ({
+        ...o,
+        master: bots.find((b) => b.botId === o.masterBotId) || null,
+        workers: bots.filter((b) => b.orgId === o.orgId && b.botId !== o.masterBotId),
+      })),
+    }
+  })
 
-  // POST /bot — 登记或更新一个 bot 的绑定（kind: master|worker, role）
+  // POST /org — 设组织的 master（一个组织只能有一个，重设即替换）
+  fastify.post('/org', async (request, reply) => {
+    const OrgSchema = z.object({
+      orgId: z.string().min(1),
+      name: z.string().default(''),
+      masterBotId: z.string().default(''),
+      agent: z.string().default('pi'),
+    })
+    const org = OrgSchema.parse(request.body)
+
+    const bots = await store.getBots()
+    if (org.masterBotId) {
+      const bot = bots.find((b) => b.botId === org.masterBotId)
+      if (!bot) return reply.code(404).send({ error: `bot 未绑定：${org.masterBotId}` })
+      // 一个 bot 只能当同一个组织的 master
+      const others = await store.getOrgs()
+      const conflict = others.find((o) => o.masterBotId === org.masterBotId && o.orgId !== org.orgId)
+      if (conflict) {
+        return reply.code(409).send({ error: `该 bot 已是组织 ${conflict.orgId} 的 master` })
+      }
+      // 他组织约束：一个组织只有一个 master，这里直接替换
+    }
+
+    await store.registerOrg(org)
+    await store.appendBotLedger(
+      `org:${org.orgId} master=${org.masterBotId || '未设'} agent=${org.agent}`
+    )
+    return { ok: true, orgId: org.orgId, masterBotId: org.masterBotId }
+  })
+
+  // DELETE /org/:orgId — 解绑组织（不动 Orca 项目本身）
+  fastify.delete('/org/:orgId', async (request) => {
+    await store.unregisterOrg(request.params.orgId)
+    return { ok: true }
+  })
+
+  // GET /bots — bot 清单，kind 由所属组织推导
+  fastify.get('/bots', async () => {
+    const [orgs, bots] = await Promise.all([store.getOrgs(), store.getBots()])
+    return {
+      bots: bots.map((b) => {
+        const org = orgs.find((o) => o.orgId === b.orgId)
+        const isMaster = org && org.masterBotId === b.botId
+        return { ...b, kind: isMaster ? 'master' : 'worker', orgName: org?.name || '' }
+      }),
+      orgs,
+    }
+  })
+
+  // POST /bot — 把 bot 绑到组织并规定角色
   fastify.post('/bot', async (request, reply) => {
     const BotSchema = z.object({
       botId: z.string().min(1),
       botName: z.string().default(''),
-      kind: z.enum(['master', 'worker']).default('worker'),
+      orgId: z.string().default(''),
       role: z.string().default(''),
       purpose: z.string().default(''),
       projectId: z.string().default(''),
@@ -467,7 +545,9 @@ async function createServer(ledgerDir = LEDGER_DIR) {
     })
     const bot = BotSchema.parse(request.body)
     await store.registerBot(bot)
-    await store.appendBotLedger(`bot:${bot.botId} 绑定 kind=${bot.kind} role=${bot.role || '-'}`)
+    await store.appendBotLedger(
+      `bot:${bot.botId} org=${bot.orgId || '-'} role=${bot.role || '-'}`
+    )
     return { ok: true, botId: bot.botId }
   })
 
@@ -672,34 +752,6 @@ async function createServer(ledgerDir = LEDGER_DIR) {
     })
 
     return { ok: true, rejectCount: line.rejectCount, needsOwnerAttention }
-  })
-
-  // GET /workers — 获取 worker 清单
-  fastify.get('/workers', async (request, reply) => {
-    const workers = await store.getWorkers()
-    return { workers }
-  })
-
-  // POST /worker — 注册 worker
-  fastify.post('/worker', async (request, reply) => {
-    const WorkerSchema = z.object({
-      botId: z.string().min(1),
-      role: z.string().min(1),
-      skills: z.array(z.string()).optional(),
-      description: z.string().optional(),
-    })
-
-    const data = WorkerSchema.parse(request.body)
-    await store.registerWorker(data)
-
-    return { ok: true, botId: data.botId }
-  })
-
-  // DELETE /worker/:botId — 注销 worker
-  fastify.delete('/worker/:botId', async (request, reply) => {
-    const { botId } = request.params
-    await store.unregisterWorker(botId)
-    return { ok: true }
   })
 
   // POST /topic/:topicId/line/:lineId/accept — 验收通过
