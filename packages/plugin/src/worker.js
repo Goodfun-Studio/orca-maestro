@@ -361,7 +361,45 @@ export async function main({ orca }) {
   
   // 注册 ledger 控制命令
   await registerLedgerCommands(orca)
-  
+
+  // 面板通过 orca.pluginRequest 调用这些 handler
+  orca.panels.handle('ledger.status', async () => {
+    return await checkLedgerStatus()
+  })
+
+  orca.panels.handle('ledger.start', async () => {
+    const status = await checkLedgerStatus()
+    if (status.running) return { ok: true, port: status.port, alreadyRunning: true }
+
+    const { spawn } = await import('node:child_process')
+    const cliPath = new URL('../../ledger/src/server.js', import.meta.url).pathname
+    const child = spawn('node', [cliPath], {
+      detached: true,
+      stdio: 'ignore',
+      env: { ...process.env },
+    })
+    child.unref()
+
+    for (let i = 0; i < 10; i++) {
+      await new Promise(resolve => setTimeout(resolve, 500))
+      const check = await checkLedgerStatus()
+      if (check.running) return { ok: true, port: check.port }
+    }
+    throw new Error('启动超时')
+  })
+
+  orca.panels.handle('ledger.stop', async () => {
+    const status = await checkLedgerStatus()
+    if (!status.running) return { ok: true, alreadyStopped: true }
+
+    const token = await readFile(join(LEDGER_DIR, 'token'), 'utf-8')
+    await fetch(`http://127.0.0.1:${status.port}/shutdown`, {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${token}` },
+    })
+    return { ok: true }
+  })
+
   console.log('Maestro worker ready.')
 }
 
