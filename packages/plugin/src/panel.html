@@ -67,7 +67,10 @@
     <h2>组织（一个项目 = 一个组织，只能有一个 master）</h2>
     <div id="orgList" class="muted">加载中…</div>
     <div class="card" style="margin-top:8px">
-      <div class="tiny muted" style="margin-bottom:6px">提议新 bot（Orca 会让你确认后才创建；建好后在上面绑进组织）</div>
+      <div class="tiny muted" style="margin-bottom:6px">
+        Orca 规定：bot 只能由「某个已有 bot 在它自己的聊天里」发起创建，然后你在那个聊天里点
+        <em>Create bot</em>。插件造不出 bot，只能把该发的话准备好。
+      </div>
       <select id="bTemplate"></select>
       <input id="bName" placeholder="bot 名，如 master-1" />
       <input id="bPurpose" placeholder="职责，一句话（写进 SOUL.md 首行）" />
@@ -84,6 +87,14 @@
         <div class="tiny muted" style="margin-bottom:6px">② 或者发给任一已有 bot，让它替你建</div>
         <pre id="bMsg2" class="tiny" style="white-space:pre-wrap;background:var(--orca-muted,#f3f4f6);padding:6px;border-radius:6px;margin:0"></pre>
         <button id="bCopy" style="margin-top:6px">复制②</button>
+        <div class="line" style="margin-top:8px">
+          <div class="tiny muted" style="margin-bottom:6px">③ 打开一个 bot 的聊天，把②粘进去</div>
+          <div class="row">
+            <select id="bChatBot"></select>
+            <button id="bOpenChat" style="padding:4px 8px">打开聊天</button>
+          </div>
+          <div id="bChatMsg"></div>
+        </div>
       </div>
     </div>
   </section>
@@ -193,6 +204,9 @@ async function refreshOrgs() {
     state.roles = res?.roles || []
     renderOrgs()
     renderOrgSelects()
+    $('bChatBot').innerHTML = state.bots.length
+      ? state.bots.map((b) => `<option value="${esc(b.botName || b.botId)}">${esc(b.botName || b.botId)}</option>`).join('')
+      : '<option value="">没有已有 bot</option>'
   } catch (e) {
     $('orgList').textContent = /fetch failed/i.test(e.message)
       ? 'Ledger 未启动（点上面的「启动」）'
@@ -304,6 +318,17 @@ function applyTemplate() {
   if (t.agent) $('bAgent').value = t.agent
   if (!$('bName').value) {
     $('bName').placeholder = `bot 名，如 ${t.id}-1`
+  }
+}
+
+$('bOpenChat').onclick = async () => {
+  const botName = $('bChatBot').value
+  if (!botName) return msg($('bChatMsg'), '先选一个 bot')
+  try {
+    const r = await req('bots.openChat', { botName })
+    msg($('bChatMsg'), `已打开 ${botName} 的「${r.title || 'Home'}」聊天`, 'ok')
+  } catch (e) {
+    msg($('bChatMsg'), '打开失败：' + e.message)
   }
 }
 

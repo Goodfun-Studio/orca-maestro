@@ -600,6 +600,17 @@ export default async function activate(orca) {
   })
 
   // 话题
+  // 打开某个 bot 的 Home 聊天——bot 只能在自己的聊天里发起创建 bot
+  orca.panels.handle('bots.openChat', async ({ botName }) => {
+    if (!botName) throw Object.assign(new Error('先选一个 bot'), { code: 'invalid_params' })
+    const list = await orcaCli(['bot', 'chats', '--bot', botName, '--json'])
+    const chats = list?.result?.chats ?? list?.chats ?? []
+    const home = chats.find((c) => c.home) || chats[0]
+    if (!home) throw Object.assign(new Error(`${botName} 还没有聊天`), { code: 'action_failed' })
+    const opened = await orcaCli(['bot', 'chats', 'open', home.id, '--bot', botName, '--focus', '--json'])
+    return { bot: botName, chatId: home.id, title: home.title, ...(opened?.result ?? {}) }
+  })
+
   // bot 模板清单（面板预填用）
   orca.panels.handle('bots.templates', async () => ({
     templates: BOT_TEMPLATES.map(({ soulHints, ...rest }) => rest),
