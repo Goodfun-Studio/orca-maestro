@@ -325,8 +325,12 @@ async function openTopic(orca, req) {
 
   const l = await ledger()
   const { orgs } = await l.call('/orgs')
-  const org = orgs.find((o) => o.orgId === req.orgId)
-  if (!org) throw new Error(`组织未配置：${req.orgId}（先在面板把它绑上 master）`)
+  const org =
+    orgs.find((o) => o.orgId === req.orgId) || orgs.find((o) => o.name === req.orgId)
+  if (!org) {
+    const known = orgs.map((o) => `${o.name || '?'} = ${o.orgId}`).join('；') || '（一个都没配）'
+    throw new Error(`组织未配置：${req.orgId}。已配置：${known}`)
+  }
   if (!org.masterBotId) throw new Error(`组织「${org.name || org.orgId}」还没有 master`)
 
   const master = org.master
@@ -520,7 +524,9 @@ export default async function activate(orca) {
 
     const gitProjects = projects.projects.filter((p) => p.kind === 'git' && !p.hidden)
     const orgRows = gitProjects.map((p) => {
-      const o = orgs.find((x) => x.orgId === p.id)
+      // 同一个项目有两套 id（CLI 的 project list 给 github:owner/repo，host API 给裸 uuid），
+      // 所以对不上时按名字兜底，避免「明明配了 master 却显示无 master」
+      const o = orgs.find((x) => x.orgId === p.id) || orgs.find((x) => x.name === p.name)
       const members = allBots.filter((b) => b.orgId === p.id)
       return {
         orgId: p.id,
@@ -536,29 +542,19 @@ export default async function activate(orca) {
     return { orgs: orgRows, bots: allBots, roles }
   })
 
-  // 设组织的 master（一个组织一个，重设即替换）
-  orca.panels.handle('orgs.setMaster', async ({ orgId, name, masterBotId, agent }) => {
+  // 设组织的 master（一个组织一个，重设即替换；未绑定的 bot 由台账自动补绑）
+  orca.panels.handle('orgs.setMaster', async ({ orgId, name, masterBotId, masterBotName, agent }) => {
     const l = await ledger()
-    const res = await l.call('/org', {
+    return await l.call('/org', {
       method: 'POST',
-      body: JSON.stringify({ orgId, name: name || '', masterBotId, agent: agent || 'pi' }),
+      body: JSON.stringify({
+        orgId,
+        name: name || '',
+        masterBotId: masterBotId || '',
+        masterBotName: masterBotName || '',
+        agent: agent || 'pi',
+      }),
     })
-    if (masterBotId) {
-      const { bots } = await l.call('/bots')
-      const bot = bots.find((b) => b.botId === masterBotId)
-      await l.call('/bot', {
-        method: 'POST',
-        body: JSON.stringify({
-          botId: masterBotId,
-          botName: bot?.botName || '',
-          orgId,
-          role: bot?.role || 'master',
-          purpose: bot?.purpose || '',
-          agent: agent || 'pi',
-        }),
-      })
-    }
-    return res
   })
 
   // 把 bot 加进组织并规定角色（除 master 外都是 worker）

@@ -416,12 +416,16 @@ test('一个组织只能有一个 master，话题归属组织', async (t) => {
   assert.equal(org1.master.botId, 'bot-w')
   assert.equal(org1.workers.length, 1) // bot-m 变回 worker
 
-  // 未绑定的 bot 不能当 master
-  const ghost = await fetch(`${base}/org`, {
+  // 还没绑进台账的 bot 设成 master 时自动补绑（面板是「先设 master」）
+  const fresh = await fetch(`${base}/org`, {
     method: 'POST', headers: H,
-    body: JSON.stringify({ orgId: 'org-3', masterBotId: 'nope' }),
+    body: JSON.stringify({ orgId: 'org-3', masterBotId: 'bot-new', masterBotName: '新的 master' }),
   })
-  assert.equal(ghost.status, 404)
+  assert.equal(fresh.status, 200)
+  const orgs3 = (await (await fetch(`${base}/orgs`, { headers: H })).json()).orgs
+  const org3 = orgs3.find((o) => o.orgId === 'org-3')
+  assert.equal(org3.masterBotId, 'bot-new')
+  assert.equal(org3.master.botName, '新的 master')
 
   // 话题带 orgId
   await fetch(`${base}/topic`, {

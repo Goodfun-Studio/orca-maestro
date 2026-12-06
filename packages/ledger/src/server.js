@@ -489,24 +489,39 @@ async function createServer(ledgerDir = LEDGER_DIR) {
       orgId: z.string().min(1),
       name: z.string().default(''),
       masterBotId: z.string().default(''),
+      masterBotName: z.string().default(''),
       agent: z.string().default('pi'),
     })
     const org = OrgSchema.parse(request.body)
 
-    const bots = await store.getBots()
     if (org.masterBotId) {
-      const bot = bots.find((b) => b.botId === org.masterBotId)
-      if (!bot) return reply.code(404).send({ error: `bot 未绑定：${org.masterBotId}` })
       // 一个 bot 只能当同一个组织的 master
-      const others = await store.getOrgs()
-      const conflict = others.find((o) => o.masterBotId === org.masterBotId && o.orgId !== org.orgId)
+      const orgs = await store.getOrgs()
+      const conflict = orgs.find((o) => o.masterBotId === org.masterBotId && o.orgId !== org.orgId)
       if (conflict) {
         return reply.code(409).send({ error: `该 bot 已是组织 ${conflict.orgId} 的 master` })
       }
-      // 他组织约束：一个组织只有一个 master，这里直接替换
+
+      // 还没绑进台账的 bot 自动补绑（面板是「先设 master」，不能要求它先绑）
+      const bots = await store.getBots()
+      if (!bots.find((b) => b.botId === org.masterBotId)) {
+        await store.registerBot({
+          botId: org.masterBotId,
+          botName: org.masterBotName || org.masterBotId,
+          orgId: org.orgId,
+          role: 'master',
+          purpose: '',
+          agent: org.agent,
+        })
+      }
     }
 
-    await store.registerOrg(org)
+    await store.registerOrg({
+      orgId: org.orgId,
+      name: org.name,
+      masterBotId: org.masterBotId,
+      agent: org.agent,
+    })
     await store.appendBotLedger(
       `org:${org.orgId} master=${org.masterBotId || '未设'} agent=${org.agent}`
     )

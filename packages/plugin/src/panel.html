@@ -241,10 +241,10 @@ function renderOrgs() {
       <div style="font-weight:600">${esc(o.name)}${o.masterBotId ? '' : ' <span class="pill" style="background:#dc2626">无 master</span>'}</div>
       <div class="tiny muted">${esc(o.projectName)}</div>
       <div class="row" style="margin-top:6px">
-        <select onchange="setMaster('${o.orgId}','${esc(o.name)}',this.value)">
+        <select onchange="setMaster('${o.orgId}', this.value)">
           ${masterOpts}
         </select>
-        <select style="max-width:90px" onchange="setMaster('${o.orgId}','${esc(o.name)}','${o.masterBotId}',this.value)">
+        <select style="max-width:90px" onchange="setMaster('${o.orgId}', undefined, this.value)">
           ${['pi','claude','codex'].map((a) => `<option value="${a}" ${a === o.agent ? 'selected' : ''}>${a}</option>`).join('')}
         </select>
       </div>
@@ -264,12 +264,18 @@ function renderOrgSelects() {
   $('tOrg').innerHTML = opts || '<option value="">没有组织</option>'
 }
 
-window.setMaster = async (orgId, name, masterBotId, agent) => {
+window.setMaster = async (orgId, masterBotId, agent) => {
   try {
-    const cur = state.orgs.find((o) => o.orgId === orgId) || {}
-    const useAgent = agent || cur.agent || 'pi'
-    const useMaster = masterBotId === undefined ? cur.masterBotId || '' : masterBotId
-    await req('orgs.setMaster', { orgId, name, masterBotId: useMaster, agent: useAgent })
+    const org = state.orgs.find((o) => o.orgId === orgId) || {}
+    const useMaster = masterBotId === undefined ? org.masterBotId || '' : masterBotId
+    const bot = state.bots.find((b) => b.botId === useMaster)
+    await req('orgs.setMaster', {
+      orgId,
+      name: org.name || '',
+      masterBotId: useMaster,
+      masterBotName: bot?.botName || '',
+      agent: agent || org.agent || 'pi',
+    })
     await refreshOrgs()
   } catch (e) { alert('设置失败：' + e.message) }
 }
