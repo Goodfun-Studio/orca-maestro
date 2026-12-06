@@ -151,20 +151,159 @@ export async function main({ orca }) {
   
   // 命令：新建话题
   orca.commands.register('maestro.topic', async () => {
-    // TODO: 打开表单（需要 panel 支持）
-    console.log('maestro.topic: TODO')
+    const topicId = `topic-${Date.now()}`
+    const goal = await orca.prompt('目标（一句话）')
+    if (!goal) return
+    
+    const boundaries = await orca.prompt('边界（不能动什么）', { required: false })
+    const acceptanceText = await orca.prompt('验收标准（每行一条）')
+    if (!acceptanceText) return
+    
+    const acceptance = acceptanceText.split('\n').filter(line => line.trim())
+    
+    await ledger.createTopic({
+      id: topicId,
+      goal,
+      boundaries: boundaries || '',
+      acceptance,
+      status: 'running',
+      createdAt: Date.now(),
+    })
+    
+    // 记录到 storage
+    const topics = await orca.storage.get('topics') || []
+    await orca.storage.set('topics', [...topics, topicId])
+    
+    await orca.notifications.show({
+      title: 'Maestro',
+      message: `话题 ${topicId} 已创建`,
+    })
   })
   
   // 命令：派活
   orca.commands.register('maestro.startLine', async () => {
-    // TODO: 打开派活表单
-    console.log('maestro.startLine: TODO')
+    // 1. 获取输入
+    const topicId = await orca.prompt('话题 ID')
+    if (!topicId) return
+    
+    const lineId = await orca.prompt('线 ID（如 line-ui）')
+    if (!lineId) return
+    
+    const role = await orca.prompt('角色（如 frontend-dev）')
+    if (!role) return
+    
+    const spec = await orca.prompt('任务说明')
+    if (!spec) return
+    
+    const acceptanceText = await orca.prompt('验收标准（每行一条）')
+    if (!acceptanceText) return
+    
+    const acceptance = acceptanceText.split('\n').filter(line => line.trim())
+    
+    try {
+      // 2. 调 ledger API 创建线，拿 lineToken
+      const { lineId: createdLineId, token: lineToken } = await ledger.startLine(topicId, {
+        id: lineId,
+        topicId,
+        role,
+        spec,
+        acceptance,
+        status: 'draft',
+      })
+      
+      // 3. 创建 worktree
+      const workspace = await orca.workspace.create({
+        name: `${topicId}/${lineId}`,
+        isolation: 'worktree',
+      })
+      
+      // 4. 存储映射
+      await orca.storage.set(`workspace:${workspace.id}`, lineId)
+      await orca.storage.set(`line:${lineId}:role`, role)
+      await orca.storage.set(`line:${lineId}:acceptance`, acceptance)
+      await orca.storage.set(`line:${lineId}:topicId`, topicId)
+      await orca.storage.set(`line:${lineId}:token`, lineToken)
+      
+      // 5. 启动 worker
+      await orca.agent.launch({
+        workspaceId: workspace.id,
+        env: {
+          LEDGER_LINE_TOKEN: lineToken,
+          LEDGER_TOPIC_ID: topicId,
+          LEDGER_LINE_ID: lineId,
+          LEDGER_ROLE: role,
+          LEDGER_ACCEPTANCE: JSON.stringify(acceptance),
+        },
+        task: spec,
+      })
+      
+      await orca.notifications.show({
+        title: 'Maestro',
+        message: `线 ${lineId} 已派活`,
+      })
+    } catch (err) {
+      await orca.notifications.show({
+        title: 'Maestro 错误',
+        message: err.message,
+        type: 'error',
+      })
+    }
   })
   
   // 命令：下判决
   orca.commands.register('maestro.verdict', async () => {
-    // TODO: 打开判决表单
-    console.log('maestro.verdict: TODO')
+    const topicId = await orca.prompt('话题 ID')
+    if (!topicId) return
+    
+    const lineId = await orca.prompt('线 ID')
+    if (!lineId) return
+    
+    const verdict = await orca.select('判决', ['通过', '打回'])
+    if (!verdict) return
+    
+    const reason = await orca.prompt('理由')
+    if (!reason) return
+    
+    try {
+      if (verdict === '打回') {
+        const { rejectCount, needsOwnerAttention } = await ledger.reject(topicId, lineId, reason)
+        
+        let message = `已打回 ${lineId}（第 ${rejectCount} 次）`
+        if (needsOwnerAttention) {
+          message += ' - 需要你的决定'
+        }
+        
+        await orca.notifications.show({
+          title: 'Maestro',
+          message,
+        })
+      } else {
+        // 通过
+        const watcherVerdict = await orca.select('Verifier 判定', ['pass', 'fail'])
+        if (!watcherVerdict) return
+        
+        const { allAccepted } = await ledger.accept(topicId, lineId, {
+          reason,
+          watcherVerdict,
+        })
+        
+        let message = `已验收通过 ${lineId}`
+        if (allAccepted) {
+          message += ' - 话题完成！'
+        }
+        
+        await orca.notifications.show({
+          title: 'Maestro',
+          message,
+        })
+      }
+    } catch (err) {
+      await orca.notifications.show({
+        title: 'Maestro 错误',
+        message: err.message,
+        type: 'error',
+      })
+    }
   })
   
   console.log('Maestro worker ready.')
