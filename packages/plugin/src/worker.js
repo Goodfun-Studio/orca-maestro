@@ -240,7 +240,7 @@ export default async function activate(orca) {
   // 项目列表（派活要用 projectId）
   orca.panels.handle('projects.list', async () => {
     const res = await orca.host.call('project.list', {})
-    return { projects: res.projects.filter((p) => p.kind === 'git') }
+    return { projects: res.projects.filter((p) => p.kind === 'git' && !p.hidden) }
   })
 
   // Bot：Orca 真实 bot + 台账绑定（kind/role）合并后给面板
