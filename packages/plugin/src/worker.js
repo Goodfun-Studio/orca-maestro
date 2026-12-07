@@ -1,4 +1,4 @@
-import { readFile, writeFile, mkdir, copyFile, rename } from 'node:fs/promises'
+import { readFile, writeFile, mkdir, copyFile, rename, rm } from 'node:fs/promises'
 import { join, dirname } from 'node:path'
 import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
@@ -160,15 +160,24 @@ async function startLedgerProcess() {
 
 const GROUP_PREFIX = 'bot-group'
 
+/** 读 JSON，失败返回 null */
+async function readJsonFile(p) {
+  try {
+    return JSON.parse(await readFile(p, 'utf-8'))
+  } catch {
+    return null
+  }
+}
+
 /** bot 的目录：~/.orca/bots/<slug>/，用 bot.json 里的 id/name 对上 */
-async function botSoul(botId, botName) {
+async function findBotDir(botId, botName) {
   const { readdir } = await import('node:fs/promises')
   const root = join(homedir(), '.orca', 'bots')
   let dirs = []
   try {
     dirs = await readdir(root, { withFileTypes: true })
   } catch {
-    return ''
+    return null
   }
   for (const d of dirs) {
     if (!d.isDirectory() || d.name.startsWith('group-')) continue
@@ -181,10 +190,15 @@ async function botSoul(botId, botName) {
       continue
     }
     if (m.id !== botId && m.name !== botName) continue
-    const soul = await readFile(join(root, d.name, 'SOUL.md'), 'utf-8').catch(() => '')
-    return soul || ''
+    return join(root, d.name)
   }
-  return ''
+  return null
+}
+
+async function botSoul(botId, botName) {
+  const dir = await findBotDir(botId, botName)
+  if (!dir) return ''
+  return (await readFile(join(dir, 'SOUL.md'), 'utf-8').catch(() => '')) || ''
 }
 
 /** 扫所有 bot 的聊天，聚出群组：{ title: { title, members:[{botName, chatId}] } } */
@@ -342,6 +356,56 @@ async function dispatchLine(orca, { projectId, topicId, lineId, botId, botName, 
   }).catch(() => {}) // 老版本 ledger 无此端点时忽略
 
   return { workspaceId: ws.workspaceId, terminalId: ws.terminalId, lineId, path: row?.path }
+}
+
+// ============================================================
+// master.json：一个 bot 承载多个话题的身份映射（原子写 + 文件锁）
+// ============================================================
+
+const MARKER_LOCK_RETRY = 40
+const MARKER_LOCK_WAIT = 50
+
+async function withFileLock(file, fn) {
+  const { open } = await import('node:fs/promises')
+  const lock = `${file}.lock`
+  let handle = null
+  for (let i = 0; i < MARKER_LOCK_RETRY; i++) {
+    try {
+      handle = await open(lock, 'wx')
+      break
+    } catch (err) {
+      if (err.code !== 'EEXIST') throw err
+      await new Promise((r) => setTimeout(r, MARKER_LOCK_WAIT))
+    }
+  }
+  if (!handle) throw new Error(`拿不到锁：${lock}（另一个开题还在写？）`)
+  try {
+    return await fn()
+  } finally {
+    await handle.close().catch(() => {})
+    await rm(lock, { force: true }).catch(() => {})
+  }
+}
+
+/** 把话题登记进 master.json：追加 topics[id]，并把 default 指向它 */
+async function writeMasterMarker(botDir, topicId, entry) {
+  const dir = join(botDir, '.orca-maestro')
+  await mkdir(dir, { recursive: true })
+  const file = join(dir, 'master.json')
+
+  return await withFileLock(file, async () => {
+    const prev = (await readJsonFile(file)) || {}
+    const next = {
+      topics: { ...(prev.topics || {}), [topicId]: entry },
+      default: topicId,
+    }
+    const tmp = `${file}.tmp-${process.pid}-${Date.now()}`
+    await writeFile(tmp, JSON.stringify(next, null, 2), { mode: 0o600 })
+    await rename(tmp, file)
+    // 顺手让 .orca-maestro 不进 git
+    await writeFile(join(dir, '.gitignore'), '*\n').catch(() => {})
+    return next
+  })
 }
 
 // ============================================================
@@ -520,6 +584,138 @@ async function openTopic(orca, req) {
   )
 
   return { topicId, orgId: org.orgId, workspaceId: ws.workspaceId, path: row?.path, master: master.botName || master.botId }
+}
+
+/** 在 master bot 上开一个专属 chat：返回 chatId（靠前后 diff 认出来） */
+async function createTopicChat(masterBotName, subject, body) {
+  const chatsOf = async () => {
+    const res = await orcaCli(['bot', 'chats', '--bot', masterBotName, '--json'])
+    return (res?.result?.chats ?? res?.chats ?? []).map((c) => c.id)
+  }
+  const before = new Set(await chatsOf().catch(() => []))
+
+  await orcaCli([
+    'orchestration', 'send',
+    '--to', `bot:${masterBotName}`,
+    '--chat', 'new',
+    '--type', 'handoff',
+    '--subject', subject,
+    '--body', body,
+    '--json',
+  ])
+
+  // 新 chat 是 before 里没有的那个
+  for (let i = 0; i < 6; i++) {
+    const after = await chatsOf().catch(() => [])
+    const fresh = after.filter((id) => !before.has(id))
+    if (fresh.length) return fresh[fresh.length - 1]
+    await new Promise((r) => setTimeout(r, 400))
+  }
+  return ''
+}
+
+/** 开题：真 bot 当 master 的完整流程 */
+async function openTopicForGroup(orca, { groupId, projectId, goal, boundaries, acceptance }) {
+  const l = await ledger()
+  const { groups } = await l.call('/groups')
+  const group = groups.find((g) => g.groupId === groupId)
+  if (!group) throw new Error(`群组未配置：${groupId}（先设默认 master 和默认项目）`)
+
+  const masterBotId = group.defaultMasterBotId
+  if (!masterBotId) throw new Error(`群组「${group.title}」没有默认 master`)
+  const useProject = projectId || group.defaultProjectId
+  if (!useProject) throw new Error(`群组「${group.title}」没有默认项目，且未指定 projectId`)
+
+  const bots = await l.call('/bots')
+  const master = bots.bots.find((b) => b.botId === masterBotId)
+  const masterBotName = master?.botName || ''
+  if (!masterBotName) throw new Error(`master bot ${masterBotId} 不在 bot 索引里`)
+
+  const masterDir = await findBotDir(masterBotId, masterBotName)
+  if (!masterDir) throw new Error(`找不到 master bot 的目录（~/.orca/bots/*）`)
+
+  const g = String(goal || '').trim()
+  const acc = (acceptance || []).map((a) => String(a).trim()).filter(Boolean)
+  if (!g) throw new Error('goal 不能为空')
+  if (!acc.length) throw new Error('验收标准不能为空')
+
+  const topicId = `topic-${Date.now().toString(36)}`
+
+  // 1) 建话题（快照 group/project/master）
+  await l.call('/topic', {
+    method: 'POST',
+    body: JSON.stringify({
+      id: topicId,
+      groupId,
+      projectId: useProject,
+      masterBotId,
+      goal: g,
+      boundaries: String(boundaries || ''),
+      acceptance: acc,
+      status: 'running',
+      createdAt: Date.now(),
+    }),
+  })
+
+  // 2) master 的申报权
+  const { masterToken } = await l.call(`/topic/${topicId}/master-token`, { method: 'POST', body: '{}' })
+
+  // 3) 本群可派的 worker（排除 master 自己）
+  const groupsMap = await listGroups()
+  const groupInfo = groupsMap[group.title]
+  const workers = (groupInfo?.members || []).filter((m) => m.botId !== masterBotId)
+
+  // 4) 在 master bot 上开专属 chat 并投递
+  const body = [
+    `你是这个话题的 master。你要做的是【拆线并申报】，不是自己实现，也不是自己验证。`,
+    '',
+    `## 话题（topicId: ${topicId}）`,
+    `目标：${g}`,
+    boundaries ? `边界：${boundaries}` : '',
+    '',
+    '## 验收标准（这是 worker 要满足的，不是你要去验证的）',
+    ...acc.map((a, i) => `${i + 1}. ${a}`),
+    '',
+    '## 你的做法',
+    '1. 把话题拆成 3-5 条互不依赖的线，一条线一个焦点',
+    '2. 每条线用下面的命令申报（申报只是排队，插件会建 worktree 并拉起 worker）',
+    `     maestro dispatch --topic ${topicId} --line <lineId> --bot <botId> --spec "<任务>" --acceptance "<可验证标准>"`,
+    '3. 申报完就结束本轮。之后用 `maestro queue` 看各线状态，不合格再派',
+    '',
+    '## 本群可派的 worker',
+    workers.length ? workers.map((w) => `- ${w.botName}（${w.botId}）`).join('\n') : '（没有其他成员）',
+    '',
+    '## 规则',
+    '- 你不动代码、不建 worktree、不自己跑验收',
+    '- 每条线的 --acceptance 必须能被执行成命令；答不上就别派',
+    '- 一条线只派给一个 bot',
+  ].filter(Boolean).join('\n')
+
+  const chatId = await createTopicChat(masterBotName, g.slice(0, 60), body)
+
+  // 5) 登记 chat + 写 master.json
+  if (chatId) {
+    await l.call(`/topic/${topicId}/master-chat`, {
+      method: 'POST',
+      body: JSON.stringify({ masterChatId: chatId, masterBotId }),
+    })
+  }
+  await writeMasterMarker(masterDir, topicId, {
+    token: masterToken,
+    projectId: useProject,
+    groupId,
+    chatId,
+  })
+
+  return {
+    topicId,
+    groupId,
+    projectId: useProject,
+    master: masterBotName,
+    masterDir,
+    chatId,
+    workers: workers.map((w) => w.botName),
+  }
 }
 
 async function processInbox(orca) {
@@ -788,22 +984,24 @@ export default async function activate(orca) {
     return { topics: rows }
   })
 
-  orca.panels.handle('topics.create', async ({ orgId, goal, boundaries, acceptance }) => {
-    const l = await ledger()
-    const topicId = `topic-${Date.now()}`
-    await l.call('/topic', {
-      method: 'POST',
-      body: JSON.stringify({
-        id: topicId,
-        orgId: orgId || '',
+  orca.panels.handle('topics.create', async ({ groupId, orgId, projectId, goal, boundaries, acceptance }) => {
+    try {
+      const r = await openTopicForGroup(orca, {
+        groupId: groupId || orgId,
+        projectId,
         goal,
-        boundaries: boundaries || '',
-        acceptance: acceptance.filter(Boolean),
-        status: 'running',
-        createdAt: Date.now(),
-      }),
-    })
-    return { topicId }
+        boundaries,
+        acceptance: acceptance || [],
+      })
+      await orca.host.call('notifications.show', {
+        title: 'Maestro',
+        body: `话题已开：${r.topicId}（master ${r.master}）`,
+      })
+      return { ok: true, ...r }
+    } catch (err) {
+      orca.log(`topics.create failed: ${err.message}`)
+      throw Object.assign(new Error(err.message), { code: 'action_failed' })
+    }
   })
 
   // 启动 master：按组织解析 master bot，建 worktree 并注入三要素

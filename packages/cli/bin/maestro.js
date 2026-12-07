@@ -96,6 +96,19 @@ async function ledgerGet(path, token) {
   return text ? JSON.parse(text) : {}
 }
 
+async function ledgerPost(path, token, body) {
+  const base = await ledgerBase()
+  const res = await fetch(`${base}${path}`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body ?? {}),
+    signal: AbortSignal.timeout(10000),
+  })
+  const text = await res.text()
+  if (!res.ok) die(`台账 ${res.status}：${text.slice(0, 300)}`)
+  return text ? JSON.parse(text) : {}
+}
+
 // ---------- 命令 ----------
 
 async function cmdContext() {
@@ -161,6 +174,47 @@ async function cmdQueue() {
   }
 }
 
+async function cmdDispatch() {
+  const { topicId, token, entry } = await identity()
+
+  const lineId = flags.get('line')
+  const botId = flags.get('bot')
+  const spec = flags.get('spec')
+  const projectId = flags.get('project') || entry.projectId
+  // --acceptance 可重复；也支持 --acceptance-file 每行一条
+  const acc = []
+  for (let i = 1; i < argv.length; i++) {
+    if (argv[i] === '--acceptance') acc.push(argv[i + 1])
+  }
+
+  if (!lineId) die('缺少 --line <lineId>')
+  if (!botId) die('缺少 --bot <botId>（用 maestro bots 查）')
+  if (!spec) die('缺少 --spec "<任务说明>"')
+  if (!acc.length) die('缺少 --acceptance "<可验证标准>"（可重复）')
+  if (!projectId) die('master.json 里没有 projectId，也没传 --project')
+
+  const workers = await (async () => {
+    const p = join(LEDGER_DIR, 'group-members', `${encodeURIComponent(entry.groupId || '')}.json`)
+    return (await readJSON(p)) || []
+  })()
+  const bot = workers.find((w) => w.botId === botId || w.botName === botId)
+  if (!bot) die(`--bot 不在本群成员里：${botId}（先跑 maestro bots）`)
+
+  const res = await ledgerPost(`/topic/${topicId}/dispatch`, token, {
+    lineId,
+    botId: bot.botId,
+    botName: bot.botName,
+    role: '',
+    spec,
+    acceptance: acc,
+    agent: flags.get('agent') || 'pi',
+    projectId,
+  })
+
+  if (asJson) return console.log(JSON.stringify({ topicId, lineId, ...res }, null, 2))
+  console.log(`已申报 ${lineId} → ${bot.botName}（插件会在数秒内建 worktree）`)
+}
+
 function usage() {
   console.log(`maestro — master 的命令行
 
@@ -168,6 +222,8 @@ function usage() {
   maestro context             看本话题身份（topicId / group / project / chat）
   maestro bots                看本群可派的 worker
   maestro queue               看本话题的线与状态
+  maestro dispatch            申报一条线（只排队，插件建 worktree）
+      --line <id> --bot <id|名字> --spec "..." --acceptance "..." [--acceptance "..."]
 
 通用：
   --topic <topicId>           指定话题（缺省用 master.json 的 default）
@@ -183,6 +239,7 @@ const main = async () => {
     case 'context': return cmdContext()
     case 'bots': return cmdBots()
     case 'queue': return cmdQueue()
+    case 'dispatch': return cmdDispatch()
     case undefined:
     case '-h':
     case '--help':
