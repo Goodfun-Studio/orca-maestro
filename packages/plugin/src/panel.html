@@ -59,6 +59,21 @@
                 color: var(--orca-muted-foreground, #777); margin-bottom: 6px; }
   pre { white-space: pre-wrap; background: var(--orca-muted, #f3f4f6); padding: 6px;
         border-radius: 6px; margin: 0 0 6px; font-size: 11px; }
+  /* 批量派活：子线行 */
+  .dispatchRow { border: 1px solid var(--orca-border, #e5e5e5); border-radius: 8px;
+                 padding: 8px; margin-bottom: 6px; }
+  .dispatchRow .dCheck { width: auto; margin: 0 6px 0 0; flex: 0 0 auto; }
+  /* 话题下的线列表 */
+  .lineList { margin-top: 6px; display: flex; flex-direction: column; gap: 3px; }
+  .lineRow { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+  .lineRow.hot { font-weight: 600; }
+  .badge { font-size: 10px; padding: 1px 7px; border-radius: 999px; color: #fff; margin-left: auto; flex: 0 0 auto; }
+  .badge.st-accepted { background: #16a34a; }
+  .badge.st-rejected { background: #ef4444; }
+  .badge.st-running { background: #2563eb; }
+  .badge.st-needs-owner { background: #f59e0b; color: #111; }
+  .badge.st-dispatched { background: #6b7280; }
+  .badge.st-draft, .badge.st-reported, .badge.st-verifying { background: #9ca3af; }
 </style>
 </head>
 <body>
@@ -142,14 +157,15 @@
       </div>
 
       <div class="card" style="margin-top:10px">
-        <div class="blockTitle">补派单条线（正常由 master 申报）</div>
+        <div class="blockTitle">批量派活（勾选子线，一次派出）</div>
         <select id="dTopic"></select>
-        <input id="dLine" placeholder="线 ID，如 line-ui" />
-        <select id="dBot"></select>
-        <input id="dSpec" placeholder="任务说明" />
-        <textarea id="dAcc" placeholder="本线验收标准，每行一条"></textarea>
-        <button id="dGo">派活</button>
+        <div id="dLines"></div>
+        <div class="row" style="margin-top:4px">
+          <button id="dAdd">＋ 加一条子线</button>
+          <button id="dGo" class="primary">派活</button>
+        </div>
         <div id="dMsg"></div>
+        <div id="dResults"></div>
       </div>
     </details>
   </section>
@@ -233,7 +249,7 @@ async function refreshTopics() {
     const res = await req('topics.list')
     state.topics = res?.topics || []
     renderBoard()
-    renderDispatchSelects()
+    refreshDispatchSelects()
   } catch (e) {
     $('board').textContent = /fetch failed/i.test(e.message) ? 'Ledger 未启动' : '读取失败：' + e.message
   }
@@ -272,6 +288,18 @@ function renderBoard() {
       const statusPill = done
         ? '<span class="pill" style="background:#22c55e">done</span>'
         : `<span class="pill" style="background:#f59e0b">${esc(topic.status)}</span>`
+      const lineList = lines.length
+        ? lines.map((l) => {
+            const st = l.status || 'draft'
+            const hot = st === 'running' || st === 'needs-owner'
+            return `<div class="lineRow${hot ? ' hot' : ''}" data-line="${esc(l.id || l.lineId || '')}">
+              <code>${esc(l.id || l.lineId || '?')}</code>
+              <span class="tiny">${esc(l.botName || l.botId || '-')}</span>
+              <span class="tiny muted">${esc(l.role || '')}</span>
+              <span class="badge st-${esc(st)}">${esc(st)}</span>
+            </div>`
+          }).join('')
+        : '<div class="lineRow tiny muted">（还没有线）</div>'
       return `<div class="topicRow ${done ? 'done' : ''}">
         <div class="topicHead">
           <span class="topicGoal" title="${esc(topic.goal)}">${esc(topic.goal)}</span>
@@ -284,6 +312,7 @@ function renderBoard() {
           · master ${esc(master)}
           · <code>${esc(topic.id)}</code>
         </div>
+        <div class="lineList">${lineList}</div>
         <div class="bar"><i style="width:${pct}%"></i></div>
         <div class="row" style="margin-top:6px">
           <button style="padding:2px 10px" onclick="enterTopic('${topic.id}')">
@@ -492,38 +521,134 @@ $('bOpenChat').onclick = async () => {
   } catch (e) { msg($('bChatMsg'), '打开失败：' + e.message) }
 }
 
-// ---------------- 设置：补派 ----------------
-function renderDispatchSelects() {
-  $('dTopic').innerHTML = state.topics.length
-    ? state.topics.map((t) => `<option value="${t.topic.id}">${esc(t.topic.goal)}</option>`).join('')
-    : '<option value="">没有话题</option>'
+// ---------------- 设置：批量派活 ----------------
+let dUid = 0
 
+function workerBotOptions() {
   const workers = state.groups
     .filter((g) => g.kind !== 'ghost' && g.projectId)
     .flatMap((g) => (g.workers || []).map((w) => ({
-      botId: w.botId, botName: w.botName, projectId: g.projectId, groupName: g.name,
+      botId: w.botId, botName: w.botName, projectId: g.projectId, groupName: g.name, role: w.role || '',
     })))
-  $('dBot').innerHTML = workers.length
-    ? workers.map((w) => `<option value="${w.botId}|${w.botName}|${w.projectId}">${esc(w.groupName)} / ${esc(w.botName)}</option>`).join('')
-    : '<option value="">没有可用成员</option>'
+  if (!workers.length) return '<option value="">没有可用成员</option>'
+  return workers
+    .map((w) => `<option value="${esc(w.botId)}|${esc(w.botName)}|${esc(w.projectId)}|${esc(w.role)}">${esc(w.groupName)} / ${esc(w.botName)}</option>`)
+    .join('')
+}
+
+function roleOptions() {
+  return ['<option value="">— 角色 —</option>']
+    .concat(state.roles.map((r) => `<option value="${esc(r)}">${esc(r)}</option>`))
+    .join('')
+}
+
+function dispatchRowHtml() {
+  return `<div class="dispatchRow" data-uid="dr${++dUid}">
+    <div class="row">
+      <input type="checkbox" class="dCheck" />
+      <input class="dLineId" placeholder="线 ID，如 line-ui" />
+      <button class="danger dDel" style="padding:2px 10px;flex:0 0 auto">删</button>
+    </div>
+    <div class="row">
+      <select class="dBot">${workerBotOptions()}</select>
+      <select class="dRole" style="max-width:150px">${roleOptions()}</select>
+    </div>
+    <input class="dSpec" placeholder="任务说明" />
+    <textarea class="dAcc" placeholder="本线验收标准，每行一条"></textarea>
+  </div>`
+}
+
+function addDispatchRow() {
+  $('dLines').insertAdjacentHTML('beforeend', dispatchRowHtml())
+}
+
+// 话题/群组成员刷新时只更新 select 选项，保留已填内容
+function refreshDispatchSelects() {
+  const cur = $('dTopic').value
+  $('dTopic').innerHTML = state.topics.length
+    ? state.topics.map((t) => `<option value="${t.topic.id}">${esc(t.topic.goal)}</option>`).join('')
+    : '<option value="">没有话题</option>'
+  if (cur && [...$('dTopic').options].some((o) => o.value === cur)) $('dTopic').value = cur
+
+  const botOpts = workerBotOptions()
+  const roleOpts = roleOptions()
+  document.querySelectorAll('#dLines .dispatchRow').forEach((el) => {
+    const bot = el.querySelector('.dBot')
+    const curBot = bot.value
+    bot.innerHTML = botOpts
+    if (curBot && [...bot.options].some((o) => o.value === curBot)) bot.value = curBot
+    const role = el.querySelector('.dRole')
+    const curRole = role.value
+    role.innerHTML = roleOpts
+    if (curRole && [...role.options].some((o) => o.value === curRole)) role.value = curRole
+  })
+  if (!$('dLines').children.length) addDispatchRow()
+}
+
+$('dAdd').onclick = addDispatchRow
+
+// 换 bot 时把该 bot 绑定的 role 预填进本行（用户仍可改）
+$('dLines').addEventListener('change', (ev) => {
+  if (!ev.target.classList.contains('dBot')) return
+  const row = ev.target.closest('.dispatchRow')
+  const role = row.querySelector('.dRole')
+  const boundRole = (ev.target.value.split('|')[3] || '').trim()
+  role.value = [...role.options].some((o) => o.value === boundRole) ? boundRole : ''
+})
+
+// 删行
+$('dLines').addEventListener('click', (ev) => {
+  if (!ev.target.classList.contains('dDel')) return
+  ev.target.closest('.dispatchRow').remove()
+})
+
+function renderDispatchResults(results) {
+  if (!results.length) { $('dResults').innerHTML = ''; return }
+  $('dResults').innerHTML = '<div class="blockTitle" style="margin-top:8px">派活结果</div>' +
+    results.map((x) => x.ok
+      ? `<div class="ok" style="margin:2px 0">✓ <code>${esc(x.lineId)}</code>${x.role ? ` · ${esc(x.role)}` : ''} → ${esc(x.path || x.workspaceId || '')}${x.workspaceId ? ` <span class="tiny muted">(${esc(x.workspaceId)})</span>` : ''}</div>`
+      : `<div class="err" style="margin:2px 0">✗ <code>${esc(x.lineId)}</code>${x.role ? ` · ${esc(x.role)}` : ''} — ${esc(x.error || '未知错误')}</div>`
+    ).join('')
 }
 
 $('dGo').onclick = async () => {
   const topicId = $('dTopic').value
-  const lineId = $('dLine').value.trim()
-  const [botId, botName, projectId] = $('dBot').value.split('|')
-  const spec = $('dSpec').value.trim()
-  const acceptance = $('dAcc').value.split('\n').map((s) => s.trim()).filter(Boolean)
   if (!topicId) return msg($('dMsg'), '没有话题')
-  if (!lineId) return msg($('dMsg'), '线 ID 不能为空')
-  if (!botId) return msg($('dMsg'), '没有可派的 worker')
-  if (!spec) return msg($('dMsg'), '任务说明不能为空')
-  if (!acceptance.length) return msg($('dMsg'), '验收标准不能为空')
+  const rows = [...document.querySelectorAll('#dLines .dispatchRow')].map((el) => {
+    const [botId, botName, projectId] = (el.querySelector('.dBot').value || '').split('|')
+    return {
+      checked: el.querySelector('.dCheck').checked,
+      lineId: el.querySelector('.dLineId').value.trim(),
+      botId: botId || '', botName: botName || '', projectId: projectId || '',
+      role: el.querySelector('.dRole').value.trim(),
+      spec: el.querySelector('.dSpec').value.trim(),
+      acceptance: el.querySelector('.dAcc').value.split('\n').map((s) => s.trim()).filter(Boolean),
+    }
+  })
+  const picked = rows.filter((r) => r.checked)
+  if (!picked.length) return msg($('dMsg'), '先勾选要派活的子线')
+  for (const r of picked) {
+    if (!r.lineId) return msg($('dMsg'), '勾选的子线里有线 ID 为空')
+    if (!r.botId) return msg($('dMsg'), `子线 ${r.lineId} 没有可派的 worker`)
+    if (!r.spec) return msg($('dMsg'), `子线 ${r.lineId} 的任务说明不能为空`)
+    if (!r.acceptance.length) return msg($('dMsg'), `子线 ${r.lineId} 的验收标准不能为空`)
+  }
+  const topic = state.topics.find((t) => t.topic.id === topicId)
+  const projectId = topic?.topic.projectId || picked[0].projectId
+  if (!projectId) return msg($('dMsg'), '话题没绑项目，派活需要 projectId')
   $('dGo').disabled = true
-  msg($('dMsg'), '派活中…', 'muted')
+  msg($('dMsg'), `派活中（${picked.length} 条）…`, 'muted')
   try {
-    const r = await req('line.dispatch', { projectId, topicId, lineId, botId, botName, spec, acceptance, agent: 'pi' })
-    msg($('dMsg'), `已派活 → ${r.path || r.workspaceId}`, 'ok')
+    const r = await req('line.dispatchBatch', {
+      topicId, projectId, agent: 'pi',
+      lines: picked.map(({ lineId, botId, botName, role, spec, acceptance }) => ({ lineId, botId, botName, role, spec, acceptance })),
+    })
+    const results = r?.results || []
+    renderDispatchResults(results)
+    const okN = results.filter((x) => x.ok).length
+    msg($('dMsg'),
+      okN === picked.length ? `已派活 ${okN} 条` : `部分成功：${okN}/${picked.length}（详见下方逐条结果）`,
+      okN === picked.length ? 'ok' : 'err')
     refreshTopics()
   } catch (e) { msg($('dMsg'), '失败：' + e.message) }
   $('dGo').disabled = false
