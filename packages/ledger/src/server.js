@@ -701,7 +701,27 @@ async function createServer(ledgerDir = LEDGER_DIR) {
       reply.code(400).send({ error: 'topicId mismatch' })
       return
     }
-    await store.saveLine(topicId, body)
+    // 复派同一条线：保留打回/推翻计数与历史证据，只更新本期内容
+
+    const prev = await store.getLine(topicId, body.id)
+
+    const merged = prev
+
+      ? {
+
+          ...body,
+
+          rejectCount: prev.rejectCount ?? 0,
+
+          overrideCount: prev.overrideCount ?? 0,
+
+          evidence: prev.evidence ?? [],
+
+        }
+
+      : body
+
+    await store.saveLine(topicId, merged)
 
     // 生成 per-dispatch token
     const lineToken = randomBytes(16).toString('base64url')
@@ -709,9 +729,9 @@ async function createServer(ledgerDir = LEDGER_DIR) {
 
     await store.appendLedger(topicId, {
       timestamp: Date.now(),
-      action: `start_line:${body.id}`,
+      action: `${prev ? 'redispatch_line' : 'start_line'}:${body.id}`,
       target: body.id,
-      reason: `Start line ${body.id}: ${body.spec.slice(0, 60)}`,
+      reason: `${prev ? `复派（保留打回 ${prev.rejectCount ?? 0} 次）` : 'Start line'} ${body.id}: ${body.spec.slice(0, 60)}`,
     })
     return { ok: true, lineId: body.id, token: lineToken }
   })

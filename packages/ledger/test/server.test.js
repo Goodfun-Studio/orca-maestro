@@ -433,3 +433,50 @@ test('群组默认值 + topic 快照', async (t) => {
   assert.equal(topic.masterBotId, 'bot-m')
   assert.equal(topic.masterChatId, 'chat-1')
 })
+
+test('复派同一条线：保留打回计数与证据', async (t) => {
+  const tempDir = await mkdtemp(join(tmpdir(), 'ledger-test-'))
+  t.after(async () => { await rm(tempDir, { recursive: true, force: true }) })
+
+  const fastify = await createServer(tempDir)
+  await fastify.listen({ port: 0, host: '127.0.0.1' })
+  t.after(async () => { await fastify.close() })
+
+  const base = `http://127.0.0.1:${fastify.server.address().port}`
+  const token = (await readFile(join(tempDir, 'token'), 'utf-8')).trim()
+  const H = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+
+  await fetch(`${base}/topic`, {
+    method: 'POST', headers: H,
+    body: JSON.stringify({ id: 'tp', goal: 'g', boundaries: '', acceptance: ['a'], status: 'running', createdAt: Date.now() }),
+  })
+
+  const mk = (spec) => fetch(`${base}/topic/tp/line`, {
+    method: 'POST', headers: H,
+    body: JSON.stringify({ id: 'l1', topicId: 'tp', spec, acceptance: ['a'], status: 'draft' }),
+  })
+
+  const r1 = await (await mk('第一版')).json()
+  assert.ok(r1.token)
+
+  // 打回一次 + 记一条证据（用 line token）
+  await fetch(`${base}/topic/tp/line/l1/report`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${r1.token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ outcome: 'ok', summary: '第一版做完了', evidence: ['/tmp/a.txt'] }),
+  })
+  await fetch(`${base}/topic/tp/line/l1/reject`, {
+    method: 'POST', headers: H, body: JSON.stringify({ reason: '不合格' }),
+  })
+
+  // 复派：换 spec，计数与证据必须还在
+  const r2 = await (await mk('第二版')).json()
+  assert.ok(r2.token)
+  assert.notEqual(r2.token, r1.token) // token 换新
+
+  const { lines } = await (await fetch(`${base}/topic/tp`, { headers: H })).json()
+  const line = lines.find((l) => l.id === 'l1')
+  assert.equal(line.spec, '第二版')
+  assert.equal(line.rejectCount, 1)
+  assert.deepEqual(line.evidence, ['/tmp/a.txt'])
+})
