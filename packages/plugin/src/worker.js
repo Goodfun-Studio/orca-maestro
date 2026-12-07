@@ -317,7 +317,7 @@ async function mainWorktreeOf(projectId) {
 }
 
 /** 建一条线的 worktree（嵌套在该项目的 main 下），返回 { id, path, parentWorktreeId } */
-async function createLineWorktree({ projectId, topicId, lineId, prompt, agent, launchAgent = true }) {
+async function createLineWorktree({ projectId, topicId, lineId, prompt, agent, launchAgent = true, extraArgs = [] }) {
   const parentPath = await mainWorktreeOf(projectId)
   if (!parentPath) throw new Error(`找不到项目 ${projectId} 的 main worktree`)
 
@@ -335,6 +335,7 @@ async function createLineWorktree({ projectId, topicId, lineId, prompt, agent, l
       '--name', name,
       '--parent-worktree', `path:${parentPath}`,
       ...(launchAgent ? ['--agent', agent || 'pi', '--prompt', prompt] : []),
+      ...extraArgs,
       '--json',
     ],
     180000
@@ -346,10 +347,12 @@ async function createLineWorktree({ projectId, topicId, lineId, prompt, agent, l
   return { id: wt.id, path: wt.path, parentWorktreeId: wt.parentWorktreeId || '', name }
 }
 
-async function dispatchLine(orca, { projectId, topicId, lineId, botId, botName, role, spec, acceptance, agent, mode = 'bot' }) {
+async function dispatchLine(orca, { projectId, topicId, lineId, botId, botName, role, spec, acceptance, agent, mode = 'bot', target = 'worktree', pr = null, repo = '' }) {
   const l = await ledger()
 
   const useMode = mode === 'agent' ? 'agent' : 'bot'
+  const useTarget = ['worktree', 'pr', 'none'].includes(target) ? target : 'worktree'
+  if (useTarget === 'pr' && !pr) throw new Error('target=pr 需要 pr 号')
 
   // bot 模式：同一个 bot 同时只干一条线（他的 cwd 是共享的，并行会踩）
   if (useMode === 'bot') {
@@ -370,6 +373,9 @@ async function dispatchLine(orca, { projectId, topicId, lineId, botId, botName, 
       botId,
       botName,
       role,
+      target: useTarget,
+      pr: useTarget === 'pr' ? Number(pr) : null,
+      repo: repo || '',
       spec,
       acceptance,
       status: 'draft',
@@ -400,46 +406,95 @@ async function dispatchLine(orca, { projectId, topicId, lineId, botId, botName, 
     'summary 不能为空，evidence 用绝对路径，commands 写你实际跑过的命令。',
   ].filter(Boolean).join('\n')
 
-  // 3. 建嵌套 worktree（parent = 该项目的 main worktree）
-  const wt = await createLineWorktree({
-    projectId,
-    topicId,
-    lineId,
-    prompt,
-    agent: agent || 'pi',
-    launchAgent: useMode === 'agent',
-  })
+  // 3. 按 target 决定要不要工作区
+  let wt = { id: '', path: '', parentWorktreeId: '', name: '' }
+  if (useTarget !== 'none') {
+    const extraArgs = useTarget === 'pr' ? ['--pr', String(pr)] : []
+    wt = await createLineWorktree({
+      projectId,
+      topicId,
+      lineId,
+      prompt,
+      agent: agent || 'pi',
+      launchAgent: useMode === 'agent',
+      extraArgs,
+    })
 
-  // 4. 写身份文件，供该 worktree 里的 agent 用 MCP 认领
-  const markerDir = join(wt.path, '.orca-maestro')
-  await mkdir(markerDir, { recursive: true })
-  await copyFile(fileURLToPath(new URL('./mcp-server.js', import.meta.url)), join(markerDir, 'mcp-server.js'))
-  await writeFile(
-    join(markerDir, 'line.json'),
-    JSON.stringify({ topicId, lineId, lineToken: created.token, role, acceptance }, null, 2),
-    { mode: 0o600 }
-  )
-  await writeFile(join(markerDir, '.gitignore'), '*\n').catch(() => {})
+    // 身份文件：让 bot/agent 在 worktree 里能自动认领
+    const markerDir = join(wt.path, '.orca-maestro')
+    await mkdir(markerDir, { recursive: true })
+    await copyFile(fileURLToPath(new URL('./mcp-server.js', import.meta.url)), join(markerDir, 'mcp-server.js'))
+    await writeFile(
+      join(markerDir, 'line.json'),
+      JSON.stringify({ topicId, lineId, lineToken: created.token, role, acceptance }, null, 2),
+      { mode: 0o600 }
+    )
+    await writeFile(join(markerDir, '.gitignore'), '*\n').catch(() => {})
 
-  // 5. 台账补 dispatch 信息（含 parent，便于按树清理）
-  await l.call(`/topic/${topicId}/line/${lineId}/dispatch`, {
-    method: 'POST',
-    body: JSON.stringify({
-      workspaceId: wt.id,
-      path: wt.path,
-      parentWorktreeId: wt.parentWorktreeId,
-    }),
-  }).catch(() => {})
+    await l.call(`/topic/${topicId}/line/${lineId}/dispatch`, {
+      method: 'POST',
+      body: JSON.stringify({
+        workspaceId: wt.id,
+        path: wt.path,
+        parentWorktreeId: wt.parentWorktreeId,
+      }),
+    }).catch(() => {})
+  } else {
+    await l.call(`/topic/${topicId}/line/${lineId}/dispatch`, {
+      method: 'POST',
+      body: JSON.stringify({ workspaceId: '', path: null }),
+    }).catch(() => {})
+  }
 
   let chatId = ''
   if (useMode === 'bot') {
-    const body = [
-      `你被派了一条线，在下面的 worktree 里干活。`,
+    const head = [
+      `你被派了一条线。`,
       '',
       `- topicId: \`${topicId}\``,
       `- lineId: \`${lineId}\``,
-      `- worktree: \`${wt.path}\``,
-      `- 分支: \`${wt.name}\``,
+    ]
+    if (useTarget === 'worktree') {
+      head.push(`- worktree: \`${wt.path}\``, `- 分支: \`${wt.name}\``)
+    } else if (useTarget === 'pr') {
+      head.push(
+        `- 仓库: \`${repo || '(由项目决定)'}\``,
+        `- PR: **#${pr}**`,
+        `- worktree: \`${wt.path}\`（只是**关联**了这个 PR，分支从 main 起的，不是 PR 分支）`
+      )
+    } else {
+      head.push('- 不需要本地工作区：用你自己的工具/连接器完成')
+    }
+
+    const how = useTarget === 'worktree'
+      ? [
+          '1. `cd` 进上面那个 worktree 再干活',
+          '2. 只改任务范围内的文件；补测试；跑验收标准里写明的命令',
+          '3. 不 push、不合并',
+        ]
+      : useTarget === 'pr'
+        ? [
+            '1. `gh pr diff ${pr}`、`gh pr view ${pr}` 看变更与讨论（不需要 checkout）',
+            '2. 要读具体文件时：`cd` 进 worktree 后 `gh pr checkout ${pr}`，再读文件定位',
+            '3. 每条意见必须落到 file:line 并说明理由；**不要 push、不要自己合并**',
+            '4. 评论 PR 属于对外动作，没被明确授权时先只回报结论',
+          ]
+        : [
+            '1. 不需要 checkout 代码；用你自己的工具查',
+            '2. 结论里写清数据来源与时间窗',
+          ]
+
+    const tail = useTarget === 'none'
+      ? ['干完后回报（不需要 worktree，所以用显式身份）：',
+         `  maestro report --topic ${topicId} --line ${lineId} --token ${created.token} \\`,
+         '    --summary "做了什么 + 怎么证明" [--evidence <path>] [--command "<命令>"]']
+      : ['干完在这个 worktree 里跑：',
+         '  maestro report --summary "做了什么 + 怎么证明它对" \\',
+         '    --evidence <文件绝对路径> --command "<实际跑过的命令>"',
+         '（身份自动从 `.orca-maestro/line.json` 读，不需要 token）']
+
+    const body = [
+      ...head,
       '',
       '## 任务',
       spec,
@@ -448,18 +503,13 @@ async function dispatchLine(orca, { projectId, topicId, lineId, botId, botName, 
       ...acceptance.map((a, i) => `${i + 1}. ${a}`),
       '',
       '## 怎么做',
-      '1. `cd` 进上面那个 worktree 再干活（所有命令都在这个目录下跑）',
-      '2. 只改任务范围内的文件；补测试；跑验收标准里写明的命令',
-      '3. 干完在这个 worktree 里跑：',
-      '     maestro report --summary "做了什么 + 怎么证明它对" \\',
-      '       --evidence <文件绝对路径> --command "<实际跑过的命令>"',
-      '   （身份自动从 `.orca-maestro/line.json` 读，不需要 token）',
-      '4. 卡住就问，不要瞎猜；做不到就用 --outcome failed 并写清原因',
+      ...how,
+      '',
+      ...tail,
       '',
       '不回报 = 这条线一直停在 dispatched。',
     ].join('\n')
 
-    // 交给真 bot：开一个该线的专属 chat 并投递
     chatId = await createTopicChat({
       orca,
       projectId,
@@ -565,6 +615,10 @@ async function pollDispatchQueue(orca) {
           spec: request.spec,
           acceptance: request.acceptance,
           agent: request.agent,
+          mode: request.mode,
+          target: request.target,
+          pr: request.pr,
+          repo: request.repo,
         })
         await l.call(`${base}/done`, {
           method: 'POST',
@@ -733,6 +787,9 @@ async function openTopicForGroup(orca, { groupId, projectId, goal, boundaries, a
     '## 你的做法',
     '1. 把话题拆成 3-5 条互不依赖的线，一条线一个焦点',
     `2. 逐条申报：maestro dispatch --topic ${topicId} --line <lineId> --bot <botId> --spec "<任务>" --acceptance "<可验证标准>"`,
+    '   · 改代码：默认 `--target worktree`（插件建 worktree，worker cd 进去干活）',
+    '   · 审 PR：`--target pr --pr <PR号> [--repo owner/name]`（worktree 会 checkout 该 PR）',
+    '   · 不需要代码（查日志/triage/汇总）：`--target none`（不建工作区，worker 用自己的工具）',
     '3. 申报完就结束本轮；之后用 maestro queue 看状态',
     '',
     '## 本群可派的 worker',

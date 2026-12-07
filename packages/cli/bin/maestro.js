@@ -216,6 +216,9 @@ async function cmdDispatch() {
   const botId = flags.get('bot')
   const spec = flags.get('spec')
   const projectId = flags.get('project') || entry.projectId
+  const target = String(flags.get('target') || 'worktree')
+  const prRaw = flags.get('pr')
+  const pr = prRaw === undefined ? null : Number(prRaw)
   // --acceptance 可重复；也支持 --acceptance-file 每行一条
   const acc = []
   for (let i = 1; i < argv.length; i++) {
@@ -244,10 +247,14 @@ async function cmdDispatch() {
     acceptance: acc,
     agent: flags.get('agent') || 'pi',
     projectId,
+    target,
+    pr: target === 'pr' ? pr : null,
+    repo: String(flags.get('repo') || ''),
   })
 
   if (asJson) return console.log(JSON.stringify({ topicId, lineId, ...res }, null, 2))
-  console.log(`已申报 ${lineId} → ${bot.botName}（插件会在数秒内建 worktree）`)
+  const what = target === 'pr' ? `PR #${pr}` : target === 'none' ? '（无工作区，用它自己的工具）' : 'worktree'
+  console.log(`已申报 ${lineId} → ${bot.botName} · ${what}（插件会在数秒内执行）`)
 }
 
 async function cmdReport() {
@@ -290,6 +297,7 @@ function usage() {
   maestro queue               看本话题的线与状态
   maestro dispatch            申报一条线（只排队，插件建 worktree）
       --line <id> --bot <id|名字> --spec "..." --acceptance "..." [--acceptance "..."]
+      [--target worktree|pr|none] [--pr <n>] [--repo owner/name]
   maestro report              回报一条线（worker 用）
       cd 进派给你的 worktree 后直接跑（身份从 .orca-maestro/line.json 读，无需传 token）
       --summary "..." [--outcome ok|failed] [--evidence <path>]... [--command "<命令>"]...

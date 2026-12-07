@@ -35,6 +35,9 @@ const LineSchema = z.object({
   botName: z.string().optional(),
   parentLineId: z.string().optional(),
   role: z.string().default(''),   // 不再使用；人格来自 bot 的 SOUL.md
+  target: z.enum(['worktree', 'pr', 'none']).default('worktree'),  // 工作对象
+  pr: z.number().nullable().optional(),
+  repo: z.string().default(''),   // owner/name，pr 模式用
   spec: z.string().min(1),
   acceptance: z.array(z.string().min(1)).min(1),
   dispatchId: z.string().optional(),
@@ -431,6 +434,9 @@ async function createServer(ledgerDir = LEDGER_DIR) {
       acceptance: z.array(z.string().min(1)).min(1),
       agent: z.string().default('pi'),
       projectId: z.string().min(1),
+      target: z.enum(['worktree', 'pr', 'none']).default('worktree'),
+      pr: z.number().nullable().optional(),
+      repo: z.string().default(''),
     })
     const body = DispatchReqSchema.parse(request.body)
 
@@ -821,7 +827,7 @@ async function createServer(ledgerDir = LEDGER_DIR) {
   fastify.post('/topic/:topicId/line/:lineId/dispatch', async (request, reply) => {
     const { topicId, lineId } = request.params
     const DispatchSchema = z.object({
-      workspaceId: z.string().min(1),
+      workspaceId: z.string().default(''),
       terminalId: z.string().nullable().optional(),
       path: z.string().nullable().optional(),
       parentWorktreeId: z.string().nullable().optional(),
@@ -834,7 +840,7 @@ async function createServer(ledgerDir = LEDGER_DIR) {
       return
     }
 
-    line.workspaceId = body.workspaceId
+    if (body.workspaceId) line.workspaceId = body.workspaceId
     line.path = body.path ?? null
     if (body.parentWorktreeId !== undefined) line.parentWorktreeId = body.parentWorktreeId
     if (body.terminalId) line.terminalId = body.terminalId

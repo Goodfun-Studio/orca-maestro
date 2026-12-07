@@ -134,6 +134,21 @@ Orca 没有「把已有 bot 派到某个 worktree」的能力（`orca bot` 无�
 - 插件进程没有会话身份，发 orchestration 消息要 `--from <终端 handle>`
   并剥掉 `ORCA_AGENT_SESSION_ID` 等变量（否则报 `no_active_sender_terminal` 或 `consumer_fenced`）
 
+### 5.0.1 线的 target：工作对象不同，派活方式不同
+
+无条件给一条 worktree 只适合「改代码」。所以线有 `target`：
+
+| target | 建 worktree | handoff 内容 | 适用 |
+|---|---|---|---|
+| `worktree`（默认） | 是，从 base 分支 | worktree 路径，cd 进去改代码，不 push | dev / tester |
+| `pr` | 是，`--pr <n>` | 仓库 + PR 号 + worktree 路径；用 `gh pr diff/view` 评；要读文件再 `gh pr checkout` | reviewer |
+| `none` | 否 | 只有 spec + 验收；用它自己的工具，回报时用显式 `--token` | triage / 汇总 / 播报 |
+
+**实测注意**：Orca 的 `worktree create --pr <n>` 只把 PR **关联**到工作区
+（`worktree ps` 里 `linkedPR`），分支仍从 main 起，**不会 checkout PR 分支**。
+所以 `pr` 模式的 handoff 必须明确「要看代码自己 `gh pr checkout <n>`」，
+不能写成"已 checkout"（第一版就这么写错了，bot 靠 `gh pr diff` 绕过去了）。
+
 ### 5.1 为什么 master 走 CLI 而不是 MCP
 
 - 插件 MCP 对 bot 不可达（已实测）
