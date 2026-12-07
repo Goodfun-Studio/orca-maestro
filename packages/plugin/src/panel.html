@@ -11,20 +11,17 @@
     background: var(--orca-background, #fff);
     color: var(--orca-foreground, #111);
   }
-  section { margin-bottom: 16px; }
+  section { margin-bottom: 14px; }
   h2 { font-size: 11px; text-transform: uppercase; letter-spacing: .06em;
        color: var(--orca-muted-foreground, #777); margin: 0 0 8px; font-weight: 600; }
   .card { border: 1px solid var(--orca-border, #e5e5e5); border-radius: 8px;
           background: var(--orca-card, #fff); padding: 10px; }
-  .org { border: 1px solid var(--orca-border, #e5e5e5); border-radius: 8px;
-         background: var(--orca-card, #fff); padding: 10px; margin-bottom: 8px; }
-  .org.is-masterless { border-color: var(--orca-destructive, #f87171); }
   input, textarea, select {
     width: 100%; padding: 6px 8px; margin: 0 0 6px;
     border: 1px solid var(--orca-input, #ddd); border-radius: 6px;
     background: var(--orca-background, #fff); color: inherit; font: inherit;
   }
-  textarea { min-height: 52px; resize: vertical; }
+  textarea { min-height: 48px; resize: vertical; }
   button {
     padding: 6px 12px; border-radius: 6px; border: 1px solid var(--orca-border, #ddd);
     background: var(--orca-secondary, #f5f5f5); color: inherit; font: inherit; cursor: pointer;
@@ -39,135 +36,157 @@
   .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; margin-right: 6px; }
   .on { background: #22c55e; } .off { background: #ef4444; }
   .muted { color: var(--orca-muted-foreground, #777); }
-  .pill { font-size: 11px; padding: 1px 6px; border-radius: 999px; margin-left: 6px; color: #fff; }
-  .line { border-top: 1px solid var(--orca-border, #eee); padding-top: 8px; margin-top: 8px; }
+  .pill { font-size: 11px; padding: 1px 6px; border-radius: 999px; color: #fff; }
   .err { color: var(--orca-destructive, #dc2626); font-size: 12px; margin-top: 6px; }
   .ok { color: #16a34a; font-size: 12px; margin-top: 6px; }
-  ul { margin: 4px 0; padding-left: 18px; }
-  code { font-size: 11px; background: var(--orca-muted, #f3f4f6); padding: 1px 4px; border-radius: 3px; }
   .tiny { font-size: 11px; }
+  code { font-size: 11px; background: var(--orca-muted, #f3f4f6); padding: 1px 4px; border-radius: 3px; }
+  .projGroup { margin-bottom: 14px; }
+  .projName { font-size: 12px; color: var(--orca-muted-foreground, #777); margin: 0 0 6px; }
+  .topicRow { border: 1px solid var(--orca-border, #e5e5e5); border-radius: 8px;
+              background: var(--orca-card, #fff); padding: 8px 10px; margin-bottom: 6px; }
+  .topicRow.done { opacity: .75; }
+  .topicHead { display: flex; align-items: baseline; gap: 6px; }
+  .topicGoal { font-weight: 600; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .topicMeta { font-size: 11px; color: var(--orca-muted-foreground, #777); margin-top: 2px; }
+  .bar { height: 4px; border-radius: 2px; background: var(--orca-muted, #eee); margin-top: 6px; overflow: hidden; }
+  .bar > i { display: block; height: 100%; background: #22c55e; }
+  details > summary { cursor: pointer; font-size: 11px; text-transform: uppercase;
+                      letter-spacing: .06em; color: var(--orca-muted-foreground, #777); font-weight: 600; }
+  details[open] > summary { margin-bottom: 8px; }
   .block { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--orca-border, #eee); }
   .blockTitle { font-size: 10px; letter-spacing: .06em; text-transform: uppercase;
                 color: var(--orca-muted-foreground, #777); margin-bottom: 6px; }
+  pre { white-space: pre-wrap; background: var(--orca-muted, #f3f4f6); padding: 6px;
+        border-radius: 6px; margin: 0 0 6px; font-size: 11px; }
 </style>
 </head>
 <body>
   <!-- Ledger -->
   <section>
-    <h2>Ledger</h2>
     <div class="card status">
-      <div><span id="dot" class="dot off"></span><span id="ledgerText">检查中…</span></div>
+      <div><span id="dot" class="dot off"></span><span id="ledgerText">检查中…</span>
+        <span id="queueText" class="tiny muted" style="margin-left:8px"></span></div>
       <div class="row" style="flex:0 0 auto">
         <button id="startBtn">启动</button>
         <button id="stopBtn" class="danger">停止</button>
       </div>
     </div>
     <div id="ledgerMsg"></div>
-    <div id="queueBox" class="tiny muted" style="margin-top:6px"></div>
   </section>
 
-  <!-- 组织 -->
+  <!-- 看板 -->
   <section>
-    <h2>组织（群组 = 组织 · 每个组织一个 master + 一个默认仓库）</h2>
-    <div id="orgList" class="muted">加载中…</div>
-    <div class="card" style="margin-top:8px">
-      <div class="tiny muted" style="margin-bottom:6px">
-        Orca 规定：bot 只能由「某个已有 bot 在它自己的聊天里」发起创建，然后你在那个聊天里点
-        <em>Create bot</em>。插件造不出 bot，只能把该发的话准备好。
-      </div>
-      <select id="bTemplate"></select>
-      <input id="bName" placeholder="bot 名，如 master-1" />
-      <input id="bPurpose" placeholder="职责，一句话（写进 SOUL.md 首行）" />
-      <select id="bAgent">
-        <option value="pi">pi</option>
-        <option value="claude">claude</option>
-        <option value="codex">codex</option>
-      </select>
-      <button id="bPropose">生成创建载荷</button>
-      <div id="bMsg"></div>
-      <div id="bOut" style="display:none">
-        <div class="tiny muted" style="margin:6px 0">① 粘贴到 Orca 的「创建 bot」对话框</div>
-        <pre id="bFields" class="tiny" style="white-space:pre-wrap;background:var(--orca-muted,#f3f4f6);padding:6px;border-radius:6px;margin:0 0 6px"></pre>
-        <div class="tiny muted" style="margin-bottom:6px">② 或者发给任一已有 bot，让它替你建</div>
-        <pre id="bMsg2" class="tiny" style="white-space:pre-wrap;background:var(--orca-muted,#f3f4f6);padding:6px;border-radius:6px;margin:0"></pre>
-        <button id="bCopy" style="margin-top:6px">复制②</button>
-        <div class="line" style="margin-top:8px">
-          <div class="tiny muted" style="margin-bottom:6px">③ 打开一个 bot 的聊天，把②粘进去</div>
-          <div class="row">
-            <select id="bChatBot"></select>
-            <button id="bOpenChat" style="padding:4px 8px">打开聊天</button>
-          </div>
-          <div id="bChatMsg"></div>
-        </div>
-      </div>
-    </div>
+    <h2>进行中</h2>
+    <div id="board" class="muted">加载中…</div>
   </section>
 
   <!-- 新建话题 -->
   <section>
     <h2>新建话题</h2>
     <div class="card">
-      <select id="tOrg" onchange="tOrgHint()"></select>
-      <div id="tOrgHint" class="tiny muted" style="margin:-2px 0 6px"></div>
-      <input id="tGoal" placeholder="目标（一句话）" />
-      <input id="tBounds" placeholder="边界（不要动什么，可空）" />
-      <textarea id="tAcc" placeholder="验收标准，每行一条（必须可验证）"></textarea>
-      <button id="tCreate" class="primary">创建话题</button>
+      <div class="row">
+        <input id="tGoal" placeholder="目标（一句话）" style="flex:3" />
+        <select id="tProject" style="flex:2"></select>
+      </div>
+      <div class="row">
+        <select id="tGroup" style="flex:1"></select>
+        <input id="tBounds" placeholder="边界（不要动什么，可空）" style="flex:2" />
+      </div>
+      <textarea id="tAcc" placeholder="验收标准，每行一条（必须能被命令验证）"></textarea>
+      <button id="tCreate" class="primary">创建并交给 master</button>
       <div id="tMsg"></div>
     </div>
   </section>
 
-  <!-- 派活（手工，用于补派单条） -->
+  <!-- 设置（折叠） -->
   <section>
-    <h2>补派单条线（正常由 master 申报，这里是手工兜底）</h2>
-    <div class="card">
-      <select id="dTopic"></select>
-      <input id="dLine" placeholder="线 ID，如 line-ui" />
-      <select id="dBot"></select>
-      <input id="dSpec" placeholder="任务说明" />
-      <textarea id="dAcc" placeholder="本线验收标准，每行一条"></textarea>
-      <button id="dGo">派活</button>
-      <div id="dMsg"></div>
-    </div>
-  </section>
+    <details>
+      <summary>设置</summary>
 
-  <!-- 话题 -->
-  <section>
-    <h2>话题</h2>
-    <div id="board" class="muted">无话题</div>
+      <div class="card">
+        <div class="blockTitle">群组默认值（新话题缺省用它）</div>
+        <div id="groupList" class="muted tiny">加载中…</div>
+      </div>
+
+      <div class="card" style="margin-top:10px">
+        <div class="blockTitle">建 bot</div>
+        <div class="tiny muted" style="margin-bottom:6px">
+          Orca 规定：bot 只能由已有 bot 在自己的聊天里发起创建，然后你点 Create bot。插件只准备该发的话。
+        </div>
+        <select id="bTemplate"></select>
+        <input id="bName" placeholder="bot 名，如 master-2" />
+        <input id="bPurpose" placeholder="职责，一句话（SOUL.md 首行）" />
+        <div class="row">
+          <select id="bAgent">
+            <option value="pi">pi</option>
+            <option value="claude">claude</option>
+            <option value="codex">codex</option>
+          </select>
+          <button id="bPropose">生成创建载荷</button>
+        </div>
+        <div id="bMsg"></div>
+        <div id="bOut" style="display:none">
+          <pre id="bFields"></pre>
+          <pre id="bMsg2"></pre>
+          <button id="bCopy">复制</button>
+          <div class="block">
+            <div class="tiny muted" style="margin-bottom:6px">打开一个 bot 的聊天，把上面的粘进去</div>
+            <div class="row">
+              <select id="bChatBot"></select>
+              <button id="bOpenChat">打开聊天</button>
+            </div>
+            <div id="bChatMsg" class="tiny"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card" style="margin-top:10px">
+        <div class="blockTitle">补派单条线（正常由 master 申报）</div>
+        <select id="dTopic"></select>
+        <input id="dLine" placeholder="线 ID，如 line-ui" />
+        <select id="dBot"></select>
+        <input id="dSpec" placeholder="任务说明" />
+        <textarea id="dAcc" placeholder="本线验收标准，每行一条"></textarea>
+        <button id="dGo">派活</button>
+        <div id="dMsg"></div>
+      </div>
+    </details>
   </section>
 
 <script>
 const $ = (id) => document.getElementById(id)
 const msg = (el, text, cls = 'err') => { el.className = cls; el.textContent = text }
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))
+const req = (name, input) => window.orca.plugin.request(name, input || {})
 
-async function req(name, input) {
-  return await window.orca.plugin.request(name, input || {})
-}
-
-let state = { orgs: [], bots: [], roles: [], topics: [] }
-
-// ---------------- Ledger ----------------
+const state = { groups: [], bots: [], roles: [], projects: [], topics: [] }
+let botTemplates = []
 let lastRunning = null
 
+// ---------------- Ledger ----------------
 async function refreshLedger() {
   try {
     const s = await req('ledger.status')
     $('dot').className = 'dot ' + (s.running ? 'on' : 'off')
-    $('ledgerText').textContent = s.running ? `运行中 · 127.0.0.1:${s.port}` : '未运行'
+    $('ledgerText').textContent = s.running ? `Ledger · ${s.port}` : 'Ledger 未运行'
     $('startBtn').disabled = !!s.running
     $('stopBtn').disabled = !s.running
-    if (s.running && lastRunning !== true) {
-      lastRunning = true
-      refreshAll()
-    }
+    if (s.running && lastRunning !== true) { lastRunning = true; refreshAll() }
     if (!s.running) lastRunning = false
   } catch {
     $('dot').className = 'dot off'
-    $('ledgerText').textContent = '状态未知'
+    $('ledgerText').textContent = 'Ledger 状态未知'
     lastRunning = false
   }
+}
+
+async function refreshQueue() {
+  try {
+    const res = await req('queue.list')
+    const n = (res?.pending || []).length
+    $('queueText').textContent = n ? `队列 ${n} 待执行` : ''
+  } catch { $('queueText').textContent = '' }
 }
 
 $('startBtn').onclick = async () => {
@@ -175,7 +194,7 @@ $('startBtn').onclick = async () => {
   msg($('ledgerMsg'), '启动中…', 'muted')
   try {
     const r = await req('ledger.start')
-    msg($('ledgerMsg'), r.alreadyRunning ? '已在运行' : `已启动，端口 ${r.port}`, 'ok')
+    msg($('ledgerMsg'), r.alreadyRunning ? '已在运行' : `已启动（${r.port}）`, 'ok')
   } catch (e) { msg($('ledgerMsg'), '启动失败：' + e.message) }
   refreshLedger()
 }
@@ -186,158 +205,206 @@ $('stopBtn').onclick = async () => {
   refreshLedger()
 }
 
-// ---------------- 组织 ----------------
-async function refreshOrgs() {
+// ---------------- 数据 ----------------
+async function refreshGroups() {
   try {
     const res = await req('orgs.list')
-    state.orgs = res?.orgs || []
+    state.groups = res?.orgs || []
     state.bots = res?.bots || []
     state.roles = res?.roles || []
-    renderOrgs()
-    renderOrgSelects()
-    $('bChatBot').innerHTML = state.bots.length
-      ? state.bots.map((b) => `<option value="${esc(b.botName || b.botId)}">${esc(b.botName || b.botId)}</option>`).join('')
-      : '<option value="">没有已有 bot</option>'
+    renderGroupSettings()
+    renderGroupSelects()
+    renderBotChatSelect()
   } catch (e) {
-    $('orgList').textContent = /fetch failed/i.test(e.message)
-      ? 'Ledger 未启动（点上面的「启动」）'
-      : '读取失败：' + e.message
+    $('groupList').textContent = /fetch failed/i.test(e.message) ? 'Ledger 未启动' : '读取失败：' + e.message
   }
 }
 
-function renderOrgs() {
-  if (!state.orgs.length) {
-    $('orgList').innerHTML = '还没有群组。在 Orca 里建一个 bot 群组，并把 master / worker 拉进去。'
+async function refreshProjects() {
+  try {
+    const res = await req('projects.list')
+    state.projects = res?.projects || []
+    renderProjectSelect()
+  } catch { state.projects = [] }
+}
+
+async function refreshTopics() {
+  try {
+    const res = await req('topics.list')
+    state.topics = res?.topics || []
+    renderBoard()
+    renderDispatchSelects()
+  } catch (e) {
+    $('board').textContent = /fetch failed/i.test(e.message) ? 'Ledger 未启动' : '读取失败：' + e.message
+  }
+}
+
+const projectName = (id) => state.projects.find((p) => p.id === id)?.name || id?.slice(0, 8) || '-'
+
+// ---------------- 看板 ----------------
+function renderBoard() {
+  if (!state.topics.length) {
+    $('board').textContent = '还没有话题。下面新建一个。'
     return
   }
-  $('orgList').innerHTML = state.orgs.map((o) => {
-    const ghost = o.kind === 'ghost'
-    const pending = !o.masterBotId ? ' is-masterless' : ''
-    const badge = ghost
-      ? ' <span class="pill" style="background:#6b7280">Orca 里已不存在</span>'
-      : o.masterBotId ? '' : ' <span class="pill" style="background:#dc2626">无 master</span>'
+  // 按项目分组
+  const byProject = new Map()
+  for (const row of state.topics) {
+    const pid = row.topic.projectId || '(未指定项目)'
+    if (!byProject.has(pid)) byProject.set(pid, [])
+    byProject.get(pid).push(row)
+  }
 
-    // MASTER：只能从群成员里选
-    const masterOpts = ['<option value="">— 未设 master —</option>']
-      .concat(o.members.map((m) => `<option value="${m.botId}" ${m.botId === o.masterBotId ? 'selected' : ''}>${esc(m.botName)}</option>`))
-      .join('')
-    const agentOpts = ['pi', 'claude', 'codex']
-      .map((a) => `<option value="${a}" ${a === o.agent ? 'selected' : ''}>${a}</option>`).join('')
-
-    // 默认仓库
-    const projOpts = ['<option value="">— 未设仓库 —</option>']
-      .concat((o.projects || []).map((p) => `<option value="${p.id}" ${p.id === o.projectId ? 'selected' : ''}>${esc(p.name)}</option>`))
-      .join('')
-
-    // worker = 群成员里除 master 外的其余 bot（来自 Orca 群组，不在这里配）
-    const members = (o.workers || []).length
-      ? o.workers.map((w) => `<div class="tiny" style="margin-top:4px">· <code>${esc(w.botName)}</code></div>`).join('')
-      : '<div class="tiny muted" style="margin-top:4px">没有其他成员。在 Orca 群组里拉人进来即可。</div>'
-
-    return `<div class="org${pending}">
-      <div style="font-weight:600">${esc(o.name)}${badge}</div>
-      <div class="tiny muted">群组${o.projectName ? ' · 仓库 ' + esc(o.projectName) : ' · 未设仓库'}</div>
-
-      <div class="block">
-        <div class="blockTitle">默认仓库（worktree 建在这里）</div>
-        <div class="row">
-          <select id="pj-${o.orgId}">${projOpts}</select>
-          <button style="padding:4px 10px" onclick="saveProject('${o.orgId}')">确认仓库</button>
+  $('board').innerHTML = [...byProject.entries()].map(([pid, rows]) => {
+    const items = rows.map(({ topic, lines }) => {
+      const total = lines.length
+      const accepted = lines.filter((l) => l.status === 'accepted').length
+      const rejects = lines.reduce((n, l) => n + (l.rejectCount || 0), 0)
+      const done = topic.status === 'done'
+      const pct = total ? Math.round((accepted / total) * 100) : 0
+      const master = state.bots.find((b) => b.botId === topic.masterBotId)?.botName || '-'
+      const statusPill = done
+        ? '<span class="pill" style="background:#22c55e">done</span>'
+        : `<span class="pill" style="background:#f59e0b">${esc(topic.status)}</span>`
+      return `<div class="topicRow ${done ? 'done' : ''}">
+        <div class="topicHead">
+          <span class="topicGoal" title="${esc(topic.goal)}">${esc(topic.goal)}</span>
+          ${statusPill}
         </div>
-        <div id="pmsg-${o.orgId}" class="tiny"></div>
-      </div>
-
-      <div class="block">
-        <div class="blockTitle">Master（只能有一个，须是群成员）</div>
-        <div class="row">
-          <select id="mst-${o.orgId}">${masterOpts}</select>
-          <select id="mag-${o.orgId}" style="max-width:90px">${agentOpts}</select>
-          <button class="primary" style="padding:4px 10px" onclick="bindMaster('${o.orgId}')">确认绑定</button>
+        <div class="topicMeta">
+          ${accepted}/${total} 线${rejects ? ` · <span style="color:#ef4444">打回 ${rejects}</span>` : ''}
+          · master ${esc(master)}
+          · <code>${esc(topic.id)}</code>
         </div>
-        <div id="mmsg-${o.orgId}" class="tiny"></div>
-      </div>
+        <div class="bar"><i style="width:${pct}%"></i></div>
+        <div class="row" style="margin-top:6px">
+          <button style="padding:2px 10px" onclick="enterTopic('${topic.id}')">
+            ${topic.masterChatId ? '进话题' : '交给 master'}
+          </button>
+          <span class="tiny muted" style="flex:2" id="tmp-${topic.id}"></span>
+        </div>
+      </div>`
+    }).join('')
+    return `<div class="projGroup"><div class="projName">${esc(projectName(pid))}</div>${items}</div>`
+  }).join('')
+}
 
-      <div class="block">
-        <div class="blockTitle">Worker（群成员里除 master 外的其余 bot）</div>
-        <div class="tiny muted" style="margin-bottom:4px">成员由 Orca 群组决定，人格用各自 bot 的 SOUL.md</div>
-        ${members}
+window.enterTopic = async (topicId) => {
+  const slot = $('tmp-' + topicId)
+  if (slot) { slot.className = 'tiny muted'; slot.textContent = '打开中…' }
+  try {
+    const r = await req('master.launch', { topicId })
+    if (slot) {
+      slot.className = 'tiny ok'
+      slot.textContent = r.reused ? '已打开该话题的 master 聊天' : '已创建话题聊天并交给 master'
+    }
+    refreshTopics()
+  } catch (e) {
+    if (slot) { slot.className = 'tiny err'; slot.textContent = '失败：' + e.message }
+  }
+}
+
+// ---------------- 新建话题 ----------------
+function renderProjectSelect() {
+  $('tProject').innerHTML = state.projects.length
+    ? state.projects.map((p) => `<option value="${p.id}">${esc(p.name)}</option>`).join('')
+    : '<option value="">没有 git 项目</option>'
+}
+
+function renderGroupSelects() {
+  const opts = state.groups
+    .filter((g) => g.kind !== 'ghost')
+    .map((g) => `<option value="${g.orgId}">${esc(g.name)}</option>`).join('')
+  $('tGroup').innerHTML = opts || '<option value="">没有群组</option>'
+  const cur = $('tGroup').value
+  const g = state.groups.find((x) => x.orgId === cur)
+  if (g && g.projectId && !$('tProject').value) renderProjectSelect()
+}
+
+$('tCreate').onclick = async () => {
+  const goal = $('tGoal').value.trim()
+  const acceptance = $('tAcc').value.split('\n').map((s) => s.trim()).filter(Boolean)
+  const groupId = $('tGroup').value
+  const projectId = $('tProject').value
+  if (!groupId) return msg($('tMsg'), '没有可用群组')
+  if (!goal) return msg($('tMsg'), '目标不能为空')
+  if (!acceptance.length) return msg($('tMsg'), '验收标准不能为空')
+  $('tCreate').disabled = true
+  msg($('tMsg'), '开题中（建 chat + 交给 master）…', 'muted')
+  try {
+    const r = await req('topics.create', {
+      groupId, projectId: projectId || undefined,
+      goal, boundaries: $('tBounds').value, acceptance,
+    })
+    msg($('tMsg'), `已开题 ${r.topicId}，master ${r.master}`, 'ok')
+    $('tGoal').value = ''; $('tBounds').value = ''; $('tAcc').value = ''
+    refreshTopics()
+  } catch (e) {
+    msg($('tMsg'), '失败：' + e.message)
+  }
+  $('tCreate').disabled = false
+}
+
+// ---------------- 设置：群组默认值 ----------------
+function renderGroupSettings() {
+  if (!state.groups.length) {
+    $('groupList').textContent = '还没有群组。在 Orca 里建一个 bot 群并把 master/worker 拉进去。'
+    return
+  }
+  $('groupList').innerHTML = state.groups.map((g) => {
+    const ghost = g.kind === 'ghost'
+    const masterOpts = ['<option value="">— 未设 —</option>']
+      .concat((g.members || []).map((m) => `<option value="${m.botId}" ${m.botId === g.masterBotId ? 'selected' : ''}>${esc(m.botName)}</option>`))
+      .join('')
+    const projOpts = ['<option value="">— 未设 —</option>']
+      .concat((g.projects || []).map((p) => `<option value="${p.id}" ${p.id === g.projectId ? 'selected' : ''}>${esc(p.name)}</option>`))
+      .join('')
+    return `<div style="margin-bottom:10px">
+      <div class="tiny" style="margin-bottom:4px"><strong>${esc(g.name)}</strong>
+        ${ghost ? '<span class="pill" style="background:#6b7280">Orca 里已不存在</span>' : ''}</div>
+      <select id="gm-${g.orgId}">${masterOpts}</select>
+      <select id="gp-${g.orgId}">${projOpts}</select>
+      <div class="row">
+        <select id="ga-${g.orgId}" style="max-width:80px">
+          ${['pi','claude','codex'].map((a) => `<option value="${a}" ${a === g.agent ? 'selected' : ''}>${a}</option>`).join('')}
+        </select>
+        <button style="padding:4px 8px" onclick="saveGroup('${g.orgId}','${esc(g.name)}')">保存默认值</button>
       </div>
+      <div id="gmsg-${g.orgId}" class="tiny"></div>
     </div>`
   }).join('')
 }
 
-window.tOrgHint = () => {
-  const org = state.orgs.find((o) => o.orgId === $('tOrg').value) || {}
-  const miss = []
-  if (!org.masterBotId) miss.push('没有 master')
-  if (!org.projectId) miss.push('没有默认仓库')
-  $('tOrgHint').textContent = miss.length
-    ? `⚠ 该组织${miss.join('、')}，开出来的话题拉不起 master（先去上面补上）`
-    : org.master ? `master：${org.master.botName}` : ''
-  $('tOrgHint').className = miss.length ? 'tiny err' : 'tiny muted'
-}
-
-function renderOrgSelects() {
-  const opts = state.orgs
-    .filter((o) => o.kind !== 'ghost')
-    .map((o) => `<option value="${o.orgId}">${esc(o.name)}${o.masterBotId ? '' : '（无 master）'}</option>`)
-    .join('')
-  $('tOrg').innerHTML = opts || '<option value="">没有组织</option>'
-  if (window.tOrgHint) tOrgHint()
-}
-
-window.bindMaster = async (orgId) => {
-  const sel = $('mst-' + orgId)
-  const agent = $('mag-' + orgId).value
-  const masterBotId = sel.value
-  if (!masterBotId) {
-    msg($('mmsg-' + orgId), '先选一个 bot 再确认', 'err')
-    return
-  }
-  const bot = state.bots.find((b) => b.botId === masterBotId)
+window.saveGroup = async (groupId, title) => {
   try {
     await req('orgs.setMaster', {
-      orgId,
-      name: (state.orgs.find((o) => o.orgId === orgId) || {}).name || '',
-      masterBotId,
-      masterBotName: bot?.botName || '',
-      agent,
+      orgId: groupId, name: title,
+      masterBotId: $('gm-' + groupId).value,
+      agent: $('ga-' + groupId).value,
     })
-    msg($('mmsg-' + orgId), `已绑定 ${bot?.botName || masterBotId} 为 master`, 'ok')
-    await refreshOrgs()
+    await req('orgs.setProject', {
+      orgId: groupId, name: title,
+      projectId: $('gp-' + groupId).value,
+      agent: $('ga-' + groupId).value,
+    })
+    msg($('gmsg-' + groupId), '已保存', 'ok')
+    await refreshGroups()
   } catch (e) {
-    msg($('mmsg-' + orgId), '绑定失败：' + e.message)
+    msg($('gmsg-' + groupId), '保存失败：' + e.message)
   }
 }
 
-window.saveProject = async (orgId) => {
-  const projectId = $('pj-' + orgId).value
-  const org = state.orgs.find((o) => o.orgId === orgId) || {}
-  try {
-    await req('orgs.setProject', { orgId, name: org.name, projectId, agent: org.agent })
-    msg($('pmsg-' + orgId), projectId ? '已设为默认仓库' : '已清除默认仓库', 'ok')
-    await refreshOrgs()
-  } catch (e) { msg($('pmsg-' + orgId), '保存失败：' + e.message) }
-}
-
-let botTemplates = []
-
+// ---------------- 设置：建 bot ----------------
 async function loadTemplates() {
   try {
     const res = await req('bots.templates')
     botTemplates = res?.templates || []
     if (!botTemplates.length) return
-    if (($('bMsg').textContent || '').startsWith('模板加载失败')) {
-      $('bMsg').textContent = ''
-      $('bMsg').className = ''
-    }
     const cur = $('bTemplate').value
     $('bTemplate').innerHTML = botTemplates
       .map((t) => `<option value="${t.id}" ${t.id === cur ? 'selected' : ''}>${esc(t.label)}</option>`).join('')
     if (!cur) applyTemplate()
-  } catch (e) {
-    msg($('bMsg'), '模板加载失败：' + e.message)
-  }
+  } catch (e) { msg($('bMsg'), '模板加载失败：' + e.message) }
 }
 
 function applyTemplate() {
@@ -345,29 +412,13 @@ function applyTemplate() {
   if (!t) return
   $('bPurpose').value = t.purpose || ''
   if (t.agent) $('bAgent').value = t.agent
-  if (!$('bName').value) $('bName').placeholder = `bot 名，如 ${t.id}-1`
 }
-
 $('bTemplate').onchange = applyTemplate
 
-$('bCopy').onclick = async () => {
-  try {
-    await navigator.clipboard.writeText($('bMsg2').textContent)
-    msg($('bMsg'), '已复制，去 bot 的聊天里粘贴', 'ok')
-  } catch {
-    msg($('bMsg'), '复制失败，手动选中上面的文字吧')
-  }
-}
-
-$('bOpenChat').onclick = async () => {
-  const botName = $('bChatBot').value
-  if (!botName) return msg($('bChatMsg'), '先选一个 bot')
-  try {
-    const r = await req('bots.openChat', { botName })
-    msg($('bChatMsg'), `已打开 ${botName} 的「${r.title || 'Home'}」聊天`, 'ok')
-  } catch (e) {
-    msg($('bChatMsg'), '打开失败：' + e.message)
-  }
+function renderBotChatSelect() {
+  $('bChatBot').innerHTML = state.bots.length
+    ? state.bots.map((b) => `<option value="${esc(b.botName || b.botId)}">${esc(b.botName || b.botId)}</option>`).join('')
+    : '<option value="">没有已有 bot</option>'
 }
 
 $('bPropose').onclick = async () => {
@@ -375,175 +426,95 @@ $('bPropose').onclick = async () => {
   const purpose = $('bPurpose').value.trim()
   if (!name || !purpose) return msg($('bMsg'), '名字和职责都要填')
   $('bPropose').disabled = true
-  msg($('bMsg'), '提交中…', 'muted')
   try {
-    await req('bots.propose', {
-      name,
-      purpose,
-      agent: $('bAgent').value,
-      templateId: $('bTemplate').value,
-    })
-    msg($('bMsg'), '已提交，去 Orca 里点“创建 bot”，然后回来绑进组织', 'ok')
-    $('bName').value = ''; $('bPurpose').value = ''
-  } catch (e) { msg($('bMsg'), '提议失败：' + e.message) }
+    const r = await req('bots.propose', { name, purpose, agent: $('bAgent').value, templateId: $('bTemplate').value })
+    if (r.mode === 'offered') {
+      msg($('bMsg'), '已生成提议卡片，去 Orca 里确认', 'ok')
+      $('bOut').style.display = 'none'
+    } else {
+      const f = r.fields
+      $('bFields').textContent =
+        `名字： ${f.name}\n职责： ${f.purpose}` +
+        (f.watches ? `\n它盯什么： ${f.watches}` : '') +
+        (f.does ? `\n它做什么： ${f.does}` : '') +
+        (f.reports ? `\n它回报什么： ${f.reports}` : '') +
+        `\nagent： ${f.agent}`
+      $('bMsg2').textContent = r.botChatMessage
+      $('bOut').style.display = 'block'
+      msg($('bMsg'), r.note || '', 'muted')
+    }
+  } catch (e) { msg($('bMsg'), '失败：' + e.message) }
   $('bPropose').disabled = false
-  refreshOrgs()
 }
 
-// ---------------- 新建话题 ----------------
-$('tCreate').onclick = async () => {
-  const orgId = $('tOrg').value
-  const goal = $('tGoal').value.trim()
-  const acceptance = $('tAcc').value.split('\n').map((s) => s.trim()).filter(Boolean)
-  if (!orgId) return msg($('tMsg'), '先选组织')
-  if (!goal) return msg($('tMsg'), '目标不能为空')
-  if (!acceptance.length) return msg($('tMsg'), '验收标准不能为空')
+$('bCopy').onclick = async () => {
   try {
-    const r = await req('topics.create', { orgId, goal, boundaries: $('tBounds').value, acceptance })
-    msg($('tMsg'), '已创建 ' + r.topicId, 'ok')
-    $('tGoal').value = ''; $('tBounds').value = ''; $('tAcc').value = ''
-    refreshBoard()
-  } catch (e) { msg($('tMsg'), '创建失败：' + e.message) }
+    await navigator.clipboard.writeText($('bMsg2').textContent)
+    msg($('bMsg'), '已复制', 'ok')
+  } catch { msg($('bMsg'), '复制失败，手动选中') }
 }
 
-async function refreshQueue() {
+$('bOpenChat').onclick = async () => {
+  const botName = $('bChatBot').value
+  if (!botName) return msg($('bChatMsg'), '先选一个 bot')
   try {
-    const res = await req('queue.list')
-    const pending = res?.pending || []
-    $('queueBox').innerHTML = pending.length
-      ? `<strong>待执行 ${pending.length}</strong>：` + pending.map((p) => `<code>${esc(p.request.lineId)}</code>`).join(' ')
-      : '队列空'
-  } catch { $('queueBox').textContent = '' }
+    const r = await req('bots.openChat', { botName })
+    msg($('bChatMsg'), `已打开 ${botName} 的「${r.title || 'Home'}」`, 'ok')
+  } catch (e) { msg($('bChatMsg'), '打开失败：' + e.message) }
 }
 
-window.launchMaster = async (topicId) => {
-  try {
-    const r = await req('master.launch', { topicId })
-    alert(`master（${r.master}）已启动：${r.path || r.workspaceId}`)
-    refreshBoard()
-  } catch (e) {
-    alert('启动失败：' + e.message)
-  }
+// ---------------- 设置：补派 ----------------
+function renderDispatchSelects() {
+  $('dTopic').innerHTML = state.topics.length
+    ? state.topics.map((t) => `<option value="${t.topic.id}">${esc(t.topic.goal)}</option>`).join('')
+    : '<option value="">没有话题</option>'
+
+  const workers = state.groups
+    .filter((g) => g.kind !== 'ghost' && g.projectId)
+    .flatMap((g) => (g.workers || []).map((w) => ({
+      botId: w.botId, botName: w.botName, projectId: g.projectId, groupName: g.name,
+    })))
+  $('dBot').innerHTML = workers.length
+    ? workers.map((w) => `<option value="${w.botId}|${w.botName}|${w.projectId}">${esc(w.groupName)} / ${esc(w.botName)}</option>`).join('')
+    : '<option value="">没有可用成员</option>'
 }
 
-// ---------------- 手工派活 ----------------
 $('dGo').onclick = async () => {
   const topicId = $('dTopic').value
   const lineId = $('dLine').value.trim()
-  const sel = $('dBot').value
-  const [botId, botName, projectId] = sel.split('|')
+  const [botId, botName, projectId] = $('dBot').value.split('|')
   const spec = $('dSpec').value.trim()
   const acceptance = $('dAcc').value.split('\n').map((s) => s.trim()).filter(Boolean)
-
   if (!topicId) return msg($('dMsg'), '没有话题')
   if (!lineId) return msg($('dMsg'), '线 ID 不能为空')
   if (!botId) return msg($('dMsg'), '没有可派的 worker')
   if (!spec) return msg($('dMsg'), '任务说明不能为空')
   if (!acceptance.length) return msg($('dMsg'), '验收标准不能为空')
-
   $('dGo').disabled = true
   msg($('dMsg'), '派活中…', 'muted')
   try {
     const r = await req('line.dispatch', { projectId, topicId, lineId, botId, botName, spec, acceptance, agent: 'pi' })
-    msg($('dMsg'), `已派活给 ${botName} → ${r.path || r.workspaceId}`, 'ok')
-    refreshBoard()
-  } catch (e) { msg($('dMsg'), '派活失败：' + e.message) }
+    msg($('dMsg'), `已派活 → ${r.path || r.workspaceId}`, 'ok')
+    refreshTopics()
+  } catch (e) { msg($('dMsg'), '失败：' + e.message) }
   $('dGo').disabled = false
 }
 
-// ---------------- 话题 ----------------
-window.verdict = async (topicId, lineId, kind) => {
-  const reason = prompt(kind === 'reject' ? '打回理由（必填）' : '验收理由（必填）')
-  if (!reason) return
-  try {
-    await req('line.verdict', { topicId, lineId, verdict: kind, reason })
-    refreshBoard()
-  } catch (e) { alert('失败：' + e.message) }
-}
-
-async function refreshBoard() {
-  try {
-    const res = await req('topics.list')
-    state.topics = res?.topics || []
-    const topicOpts = state.topics.map((t) =>
-      `<option value="${t.topic.id}">${esc(t.topic.goal)}</option>`).join('')
-    $('dTopic').innerHTML = topicOpts
-
-    // 补派用：各组织里除 master 外的成员；仓库取该组织的默认仓库
-    const workers = state.orgs
-      .filter((o) => o.kind !== 'ghost' && o.projectId)
-      .flatMap((o) =>
-        (o.workers || []).map((w) => ({
-          botId: w.botId,
-          botName: w.botName,
-          projectId: o.projectId,
-          orgName: o.name,
-        }))
-      )
-    $('dBot').innerHTML = workers.length
-      ? workers.map((w) => `<option value="${w.botId}|${w.botName}|${w.projectId}">${esc(w.orgName)} / ${esc(w.botName)}</option>`).join('')
-      : '<option value="">没有可用成员（在 Orca 群组里拉人，或给组织设默认仓库）</option>'
-
-    if (!state.topics.length) { $('board').textContent = '无话题'; return }
-
-    $('board').innerHTML = state.topics.map(({ topic, lines }) => {
-      const org = state.orgs.find((o) => o.orgId === topic.orgId) || {}
-      const masterName = org.master?.botName || ''
-      const canLaunch = !!org.masterBotId && !!org.projectId
-      const whyNot = !org.orgId
-        ? '这条话题没有归属组织'
-        : !org.masterBotId
-          ? '该组织没有 master'
-          : !org.projectId
-            ? '该组织没有默认仓库'
-            : ''
-      return `
-      <div class="card" style="margin-bottom:10px">
-        <div style="font-weight:600">${esc(topic.goal)}
-          <span class="pill" style="background:${topic.status === 'done' ? '#22c55e' : '#f59e0b'}">${topic.status}</span>
-        </div>
-        <div class="tiny muted">${esc(topic.id)}${org.orgId ? ' · 组织 ' + esc(org.name) + (masterName ? ' · master ' + esc(masterName) : '') : ''}</div>
-        <div class="row" style="margin-top:6px">
-          <button style="padding:3px 10px" ${canLaunch ? '' : 'disabled'} onclick="launchMaster('${topic.id}')">
-            启动 master${masterName ? '（' + esc(masterName) + '）' : ''}
-          </button>
-          <span class="tiny muted" style="flex:2">${esc(whyNot)}</span>
-        </div>
-        <ul class="tiny">${topic.acceptance.map((a) => `<li>${esc(a)}</li>`).join('')}</ul>
-        ${(lines || []).map((l) => `
-          <div class="line">
-            <div class="tiny"><strong>${esc(l.id)}</strong>
-              ${l.botName ? `<code>@${esc(l.botName)}</code>` : ''}
-              <span class="pill" style="background:${l.status === 'accepted' ? '#22c55e' : l.status === 'rejected' ? '#ef4444' : '#64748b'}">${l.status}</span>
-              ${l.rejectCount ? `<span style="color:#ef4444"> 打回 ${l.rejectCount}</span>` : ''}
-            </div>
-            <div class="tiny muted">${esc(l.spec)}</div>
-            ${l.evidence?.length ? `<div class="tiny muted">证据 ${l.evidence.length} 项</div>` : ''}
-            <div class="row" style="margin-top:6px">
-              <button style="padding:2px 8px" onclick="verdict('${topic.id}','${l.id}','accept')">通过</button>
-              <button class="danger" style="padding:2px 8px" onclick="verdict('${topic.id}','${l.id}','reject')">打回</button>
-            </div>
-          </div>`).join('')}
-      </div>`
-    }).join('')
-  } catch (e) {
-    $('board').textContent = '读取话题失败：' + e.message
-  }
-}
-
+// ---------------- boot ----------------
 async function refreshAll() {
-  await refreshOrgs()
-  await refreshBoard()
+  await refreshProjects()
+  await refreshGroups()
+  await refreshTopics()
   await refreshQueue()
 }
 
-// ---------------- boot ----------------
 refreshLedger()
 loadTemplates()
 setInterval(refreshLedger, 5000)
 setInterval(() => {
   if (!botTemplates.length) loadTemplates()
-  refreshOrgs(); refreshBoard(); refreshQueue()
+  if (!state.projects.length) refreshProjects()
+  refreshGroups(); refreshTopics(); refreshQueue()
 }, 8000)
 </script>
 </body>

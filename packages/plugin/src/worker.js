@@ -527,6 +527,130 @@ async function firstGitProject(orca) {
   return res.projects.find((p) => p.kind === 'git' && !p.hidden) || null
 }
 
+/** 在 master bot 上开一个专属 chat：返回 chatId（靠前后 chats diff 认出来） */
+async function createTopicChat(masterBotName, subject, body) {
+  const chatsOf = async () => {
+    const res = await orcaCli(['bot', 'chats', '--bot', masterBotName, '--json'])
+    return (res?.result?.chats ?? res?.chats ?? []).map((c) => c.id)
+  }
+  const before = new Set(await chatsOf().catch(() => []))
+
+  await orcaCli([
+    'orchestration', 'send',
+    '--to', `bot:${masterBotName}`,
+    '--chat', 'new',
+    '--type', 'handoff',
+    '--subject', subject,
+    '--body', body,
+    '--json',
+  ])
+
+  for (let i = 0; i < 8; i++) {
+    const after = await chatsOf().catch(() => [])
+    const fresh = after.filter((id) => !before.has(id))
+    if (fresh.length) return fresh[fresh.length - 1]
+    await new Promise((r) => setTimeout(r, 400))
+  }
+  return ''
+}
+
+/** 开题：建 topic + 在 master bot 上开专属 chat + 写 master.json + 投递三要素 */
+async function openTopicForGroup(orca, { groupId, projectId, goal, boundaries, acceptance }) {
+  const l = await ledger()
+  const { groups } = await l.call('/groups')
+  const group = groups.find((g) => g.groupId === groupId)
+  if (!group) throw new Error(`群组未配置：${groupId}（先在设置里设默认 master 和默认项目）`)
+
+  const masterBotId = group.defaultMasterBotId
+  if (!masterBotId) throw new Error(`群组「${group.title}」没有默认 master`)
+  const useProject = projectId || group.defaultProjectId
+  if (!useProject) throw new Error(`群组「${group.title}」没有默认项目，且未指定 projectId`)
+
+  const { bots } = await l.call('/bots')
+  const master = bots.find((b) => b.botId === masterBotId)
+  const masterBotName = master?.botName || ''
+  if (!masterBotName) throw new Error(`master bot ${masterBotId} 不在 bot 索引里`)
+
+  const masterDir = await findBotDir(masterBotId, masterBotName)
+  if (!masterDir) throw new Error('找不到 master bot 的目录（~/.orca/bots/*）')
+
+  const g = String(goal || '').trim()
+  const acc = (acceptance || []).map((a) => String(a).trim()).filter(Boolean)
+  if (!g) throw new Error('goal 不能为空')
+  if (!acc.length) throw new Error('验收标准不能为空')
+
+  const topicId = `topic-${Date.now().toString(36)}`
+
+  await l.call('/topic', {
+    method: 'POST',
+    body: JSON.stringify({
+      id: topicId,
+      groupId,
+      projectId: useProject,
+      masterBotId,
+      goal: g,
+      boundaries: String(boundaries || ''),
+      acceptance: acc,
+      status: 'running',
+      createdAt: Date.now(),
+    }),
+  })
+
+  const { masterToken } = await l.call(`/topic/${topicId}/master-token`, { method: 'POST', body: '{}' })
+
+  const groupsMap = await listGroups()
+  const info = groupsMap[group.title]
+  const workers = (info?.members || []).filter((m) => m.botId !== masterBotId)
+
+  const body = [
+    `你是这个话题的 master。你要做的是【拆线并申报】，不是自己实现，也不是自己验证。`,
+    '',
+    `## 话题（topicId: ${topicId}）`,
+    `目标：${g}`,
+    boundaries ? `边界：${boundaries}` : '',
+    '',
+    '## 验收标准（这是 worker 要满足的，不是你要去验证的）',
+    ...acc.map((a, i) => `${i + 1}. ${a}`),
+    '',
+    '## 你的做法',
+    '1. 把话题拆成 3-5 条互不依赖的线，一条线一个焦点',
+    `2. 逐条申报：maestro dispatch --topic ${topicId} --line <lineId> --bot <botId> --spec "<任务>" --acceptance "<可验证标准>"`,
+    '3. 申报完就结束本轮；之后用 maestro queue 看状态',
+    '',
+    '## 本群可派的 worker',
+    workers.length ? workers.map((w) => `- ${w.botName}（${w.botId}）`).join('\n') : '（没有其他成员）',
+    '',
+    '## 规则',
+    '- 你不动代码、不建 worktree、不自己跑验收',
+    '- 每条线的 --acceptance 必须能被执行成命令；答不上就别派',
+  ].filter(Boolean).join('\n')
+
+  const chatId = await createTopicChat(masterBotName, g.slice(0, 60), body)
+
+  if (chatId) {
+    await l.call(`/topic/${topicId}/master-chat`, {
+      method: 'POST',
+      body: JSON.stringify({ masterChatId: chatId, masterBotId }),
+    })
+  }
+  await writeMasterMarker(masterDir, topicId, {
+    token: masterToken,
+    projectId: useProject,
+    groupId,
+    chatId,
+  })
+
+  return {
+    topicId,
+    groupId,
+    projectId: useProject,
+    master: masterBotName,
+    masterDir,
+    chatId,
+    workers: workers.map((w) => w.botName),
+  }
+}
+
 /** 给一个已存在的话题补/取 master chat（旧话题迁移、面板「交给 master」都用它） */
 async function ensureMasterChat(orca, topicId) {
   const l = await ledger()
@@ -752,39 +876,45 @@ export default async function activate(orca) {
     return { orgs: rows, bots: realBots, roles }
   })
 
-  // 设组织的 master（一个组织一个，重设即替换；未绑定的 bot 由台账自动补绑）
-  orca.panels.handle('orgs.setMaster', async ({ orgId, name, masterBotId, masterBotName, agent }) => {
-    const l = await ledger()
-    return await l.call('/org', {
+  // 把群组成员绑定到 group（只记归属，人格来自 SOUL.md）
+  const bindMember = async (l, botId, botName, groupId, agent) => {
+    if (!botId) return
+    await l.call('/bot', {
       method: 'POST',
-      body: JSON.stringify({
-        orgId,
-        name: name || '',
-        masterBotId: masterBotId || '',
-        masterBotName: masterBotName || '',
-        agent: agent || 'pi',
-      }),
-    })
+      body: JSON.stringify({ botId, botName: botName || '', groupId, agent: agent || 'pi' }),
+    }).catch(() => {})
+  }
+
+  // 保存群组默认值（master / 项目 / agent 一起写，避免两次写互相覆盖）
+  const saveGroup = async ({ orgId, name, masterBotId, projectId, agent }) => {
+    const l = await ledger()
+    const { groups } = await l.call('/groups')
+    const cur = groups.find((g) => g.groupId === orgId) || {}
+    const next = {
+      groupId: orgId,
+      title: name || cur.title || String(orgId).replace(/^group:/, ''),
+      defaultProjectId: projectId !== undefined ? projectId : cur.defaultProjectId || '',
+      defaultMasterBotId: masterBotId !== undefined ? masterBotId : cur.defaultMasterBotId || '',
+      agent: agent || cur.agent || 'pi',
+      announce: cur.announce !== false,
+    }
+    await l.call('/group', { method: 'POST', body: JSON.stringify(next) })
+    if (next.defaultMasterBotId) {
+      const bots = await l.call('/bots')
+      const bot = bots.bots.find((b) => b.botId === next.defaultMasterBotId)
+      await bindMember(l, next.defaultMasterBotId, bot?.botName || '', orgId, next.agent)
+    }
+    return { ok: true, groupId: orgId, ...next }
+  }
+
+  orca.panels.handle('orgs.setMaster', async ({ orgId, name, masterBotId, agent }) => {
+    return await saveGroup({ orgId, name, masterBotId, agent })
   })
 
-  // 给组织设默认仓库（群组本身没有仓库，worktree 建在这个项目里）
   orca.panels.handle('orgs.setProject', async ({ orgId, name, projectId, agent }) => {
-    const l = await ledger()
-    const { orgs } = await l.call('/orgs')
-    const cur = orgs.find((o) => o.orgId === orgId) || {}
-    return await l.call('/org', {
-      method: 'POST',
-      body: JSON.stringify({
-        orgId,
-        name: name || cur.name || String(orgId).replace(/^group:/, ''),
-        masterBotId: cur.masterBotId || '',
-        projectId: projectId || '',
-        agent: agent || cur.agent || 'pi',
-      }),
-    })
+    return await saveGroup({ orgId, name, projectId, agent })
   })
 
-  // 把 bot 加进组织并规定角色（除 master 外都是 worker）
   // 给群组里的成员绑角色（成员资格由 Orca 群组决定，这里只定角色）
   // 话题
   // 打开某个 bot 的 Home 聊天——bot 只能在自己的聊天里发起创建 bot
