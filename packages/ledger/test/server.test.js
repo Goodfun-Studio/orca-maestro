@@ -366,7 +366,7 @@ test('master 只能申报，插件 worker 领走执行', async (t) => {
   assert.equal(forbidden.status, 401)
 })
 
-test('一个组织只能有一个 master，话题归属组织', async (t) => {
+test('群组默认值 + topic 快照', async (t) => {
   const tempDir = await mkdtemp(join(tmpdir(), 'ledger-test-'))
   t.after(async () => { await rm(tempDir, { recursive: true, force: true }) })
 
@@ -377,64 +377,59 @@ test('一个组织只能有一个 master，话题归属组织', async (t) => {
   const base = `http://127.0.0.1:${fastify.server.address().port}`
   const token = (await readFile(join(tempDir, 'token'), 'utf-8')).trim()
   const H = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+  const gid = 'group:maestro'
 
-  // 两个 bot
-  for (const [id, name] of [['bot-m', 'Master 一'], ['bot-w', 'Worker 一']]) {
+  // 1. 群组默认值
+  const g = await fetch(`${base}/group`, {
+    method: 'POST', headers: H,
+    body: JSON.stringify({
+      groupId: gid, title: 'maestro',
+      defaultProjectId: 'proj-1', defaultMasterBotId: 'bot-m', agent: 'pi', announce: true,
+    }),
+  })
+  assert.equal(g.status, 200)
+
+  const groups = (await (await fetch(`${base}/groups`, { headers: H })).json()).groups
+  const grp = groups.find((x) => x.groupId === gid)
+  assert.equal(grp.defaultProjectId, 'proj-1')
+  assert.equal(grp.defaultMasterBotId, 'bot-m')
+  assert.equal(grp.announce, true)
+
+  // 2. bot 归属群组，kind 由「是不是默认 master」推导
+  for (const [id, name] of [['bot-m', 'Master 一'], ['bot-w', '开发']]) {
     await fetch(`${base}/bot`, {
       method: 'POST', headers: H,
-      body: JSON.stringify({ botId: id, botName: name, orgId: 'org-1', role: 'x' }),
+      body: JSON.stringify({ botId: id, botName: name, groupId: gid }),
     })
   }
-
-  // 设组织 master
-  const setMaster = await fetch(`${base}/org`, {
-    method: 'POST', headers: H,
-    body: JSON.stringify({ orgId: 'org-1', name: '演示组织', masterBotId: 'bot-m', agent: 'pi' }),
-  })
-  assert.equal(setMaster.status, 200)
-
-  // kind 由组织推导
-  let bots = (await (await fetch(`${base}/bots`, { headers: H })).json()).bots
+  const { bots } = await (await fetch(`${base}/bots`, { headers: H })).json()
   assert.equal(bots.find((b) => b.botId === 'bot-m').kind, 'master')
   assert.equal(bots.find((b) => b.botId === 'bot-w').kind, 'worker')
+  assert.equal(bots.find((b) => b.botId === 'bot-w').groupId, gid)
+  // 不再写 role
+  assert.equal(bots.find((b) => b.botId === 'bot-w').role, undefined)
 
-  // 同一个 bot 不能当两个组织的 master
-  const conflict = await fetch(`${base}/org`, {
-    method: 'POST', headers: H,
-    body: JSON.stringify({ orgId: 'org-2', masterBotId: 'bot-m' }),
-  })
-  assert.equal(conflict.status, 409)
+  // 3. 旧面板字段仍可用（兼容别名）
+  const legacy = await (await fetch(`${base}/bots`, { headers: H })).json()
+  assert.equal(legacy.orgs.find((o) => o.orgId === gid).masterBotId, 'bot-m')
 
-  // 老组织重设 master = 替换（组织仍只有一个 master）
-  await fetch(`${base}/org`, {
-    method: 'POST', headers: H,
-    body: JSON.stringify({ orgId: 'org-1', masterBotId: 'bot-w' }),
-  })
-  const orgs = (await (await fetch(`${base}/orgs`, { headers: H })).json()).orgs
-  const org1 = orgs.find((o) => o.orgId === 'org-1')
-  assert.equal(org1.masterBotId, 'bot-w')
-  assert.equal(org1.master.botId, 'bot-w')
-  assert.equal(org1.workers.length, 1) // bot-m 变回 worker
-
-  // 还没绑进台账的 bot 设成 master 时自动补绑（面板是「先设 master」）
-  const fresh = await fetch(`${base}/org`, {
-    method: 'POST', headers: H,
-    body: JSON.stringify({ orgId: 'org-3', masterBotId: 'bot-new', masterBotName: '新的 master' }),
-  })
-  assert.equal(fresh.status, 200)
-  const orgs3 = (await (await fetch(`${base}/orgs`, { headers: H })).json()).orgs
-  const org3 = orgs3.find((o) => o.orgId === 'org-3')
-  assert.equal(org3.masterBotId, 'bot-new')
-  assert.equal(org3.master.botName, '新的 master')
-
-  // 话题带 orgId
+  // 4. topic 快照 + master chat 登记
   await fetch(`${base}/topic`, {
     method: 'POST', headers: H,
     body: JSON.stringify({
-      id: 'topic-org', goal: 'g', boundaries: '', acceptance: ['a'],
-      status: 'running', createdAt: Date.now(), orgId: 'org-1',
+      id: 'topic-snap', goal: 'g', boundaries: '', acceptance: ['a'],
+      status: 'running', createdAt: Date.now(),
+      groupId: gid, projectId: 'proj-1', masterBotId: 'bot-m',
     }),
   })
-  const topic = (await (await fetch(`${base}/topic/topic-org`, { headers: H })).json()).topic
-  assert.equal(topic.orgId, 'org-1')
+  const chat = await fetch(`${base}/topic/topic-snap/master-chat`, {
+    method: 'POST', headers: H,
+    body: JSON.stringify({ masterChatId: 'chat-1' }),
+  })
+  assert.equal((await chat.json()).masterChatId, 'chat-1')
+
+  const { topic } = await (await fetch(`${base}/topic/topic-snap`, { headers: H })).json()
+  assert.equal(topic.projectId, 'proj-1')
+  assert.equal(topic.masterBotId, 'bot-m')
+  assert.equal(topic.masterChatId, 'chat-1')
 })

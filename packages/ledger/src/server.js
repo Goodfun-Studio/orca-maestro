@@ -18,7 +18,11 @@ const TopicSchema = z.object({
   boundaries: z.string(),
   acceptance: z.array(z.string().min(1)).min(1), // 空数组被拒
   channel: z.array(z.string()).optional(),
-  orgId: z.string().optional(),
+  groupId: z.string().optional(),
+  projectId: z.string().optional(),
+  masterBotId: z.string().optional(),
+  masterChatId: z.string().optional(),
+  orgId: z.string().optional(),   // 旧字段，迁移后不再使用
   status: z.enum(['running', 'done']),
   createdAt: z.number(),
 })
@@ -30,7 +34,7 @@ const LineSchema = z.object({
   botId: z.string().optional(),     // 执行这条线的 bot
   botName: z.string().optional(),
   parentLineId: z.string().optional(),
-  role: z.string(),
+  role: z.string().default(''),   // 不再使用；人格来自 bot 的 SOUL.md
   spec: z.string().min(1),
   acceptance: z.array(z.string().min(1)).min(1),
   dispatchId: z.string().optional(),
@@ -217,6 +221,36 @@ class Store {
   }
 
   // 组织（Orca 里的一个项目/频道 = 一个组织，只能有一个 master）
+  // 群组默认值（替代旧的 orgs）
+  async getGroups() {
+    const data = await this.readJSON(join(this.ledgerDir, 'groups.json'))
+    return Array.isArray(data) ? data : []
+  }
+
+  async registerGroup(group) {
+    const groups = await this.getGroups()
+    const i = groups.findIndex((g) => g.groupId === group.groupId)
+    if (i >= 0) groups[i] = { ...groups[i], ...group }
+    else groups.push(group)
+    await this.writeJSON(join(this.ledgerDir, 'groups.json'), groups)
+  }
+
+  async unregisterGroup(groupId) {
+    const groups = await this.getGroups()
+    await this.writeJSON(
+      join(this.ledgerDir, 'groups.json'),
+      groups.filter((g) => g.groupId !== groupId)
+    )
+  }
+
+  async setTopicFields(topicId, patch) {
+    const topic = await this.getTopic(topicId)
+    if (!topic) return null
+    const next = { ...topic, ...patch }
+    await this.writeJSON(join(this.topicDir(topicId), 'topic.json'), next)
+    return next
+  }
+
   async getOrgs() {
     const data = await this.readJSON(join(this.ledgerDir, 'orgs.json'))
     return Array.isArray(data) ? data : []
@@ -471,6 +505,56 @@ async function createServer(ledgerDir = LEDGER_DIR) {
     })
   }
 
+  // GET /groups — 群组默认值（不含成员；成员由 Orca 群组决定，插件刷新到 group-members/）
+  fastify.get('/groups', async () => ({ groups: await store.getGroups() }))
+
+  // POST /group — 设群组默认值（默认项目 / 默认 master / agent / 播报开关）
+  fastify.post('/group', async (request) => {
+    const GroupSchema = z.object({
+      groupId: z.string().min(1),
+      title: z.string().default(''),
+      defaultProjectId: z.string().default(''),
+      defaultMasterBotId: z.string().default(''),
+      agent: z.string().default('pi'),
+      announce: z.boolean().default(true),
+    })
+    const g = GroupSchema.parse(request.body)
+    await store.registerGroup({
+      groupId: g.groupId,
+      title: g.title || g.groupId.replace(/^group:/, ''),
+      defaultProjectId: g.defaultProjectId,
+      defaultMasterBotId: g.defaultMasterBotId,
+      agent: g.agent,
+      announce: g.announce,
+    })
+    await store.appendBotLedger(
+      `group:${g.groupId} master=${g.defaultMasterBotId || '未设'} project=${g.defaultProjectId || '未设'}`
+    )
+    return { ok: true, groupId: g.groupId }
+  })
+
+  // DELETE /group/:groupId
+  fastify.delete('/group/:groupId', async (request) => {
+    await store.unregisterGroup(request.params.groupId)
+    return { ok: true }
+  })
+
+  // POST /topic/:topicId/master-chat — 登记 master 在 bot 上的专属 chat
+  fastify.post('/topic/:topicId/master-chat', async (request, reply) => {
+    const { topicId } = request.params
+    const ChatSchema = z.object({
+      masterChatId: z.string().min(1),
+      masterBotId: z.string().default(''),
+    })
+    const body = ChatSchema.parse(request.body)
+    const topic = await store.setTopicFields(topicId, {
+      masterChatId: body.masterChatId,
+      ...(body.masterBotId ? { masterBotId: body.masterBotId } : {}),
+    })
+    if (!topic) return reply.code(404).send({ error: 'Topic not found' })
+    return { ok: true, masterChatId: topic.masterChatId }
+  })
+
   // GET /orgs — 组织清单（含 master 与 worker 归属）
   fastify.get('/orgs', async () => {
     const [orgs, bots] = await Promise.all([store.getOrgs(), store.getBots()])
@@ -536,16 +620,25 @@ async function createServer(ledgerDir = LEDGER_DIR) {
     return { ok: true }
   })
 
-  // GET /bots — bot 清单，kind 由所属组织推导
+  // GET /bots — bot 索引 + 群组默认值（kind 由「是不是本群默认 master」推导，兼容旧面板）
   fastify.get('/bots', async () => {
-    const [orgs, bots] = await Promise.all([store.getOrgs(), store.getBots()])
+    const [groups, bots] = await Promise.all([store.getGroups(), store.getBots()])
+    const shaped = bots.map((b) => {
+      const g = groups.find((x) => x.groupId === b.groupId)
+      const isMaster = g && g.defaultMasterBotId === b.botId
+      return { ...b, kind: isMaster ? 'master' : 'worker', orgId: b.groupId || '' }
+    })
     return {
-      bots: bots.map((b) => {
-        const org = orgs.find((o) => o.orgId === b.orgId)
-        const isMaster = org && org.masterBotId === b.botId
-        return { ...b, kind: isMaster ? 'master' : 'worker', orgName: org?.name || '' }
-      }),
-      orgs,
+      bots: shaped,
+      groups,
+      // 旧面板还在读 orgs，先给个别名（P4 面板重做后删掉）
+      orgs: groups.map((g) => ({
+        orgId: g.groupId,
+        name: g.title,
+        masterBotId: g.defaultMasterBotId || '',
+        projectId: g.defaultProjectId || '',
+        agent: g.agent,
+      })),
     }
   })
 
@@ -554,17 +647,23 @@ async function createServer(ledgerDir = LEDGER_DIR) {
     const BotSchema = z.object({
       botId: z.string().min(1),
       botName: z.string().default(''),
-      orgId: z.string().default(''),
-      role: z.string().default(''),
+      groupId: z.string().default(''),
+      orgId: z.string().default(''),   // 旧字段，等价于 groupId
+      role: z.string().default(''),    // 旧字段，已不使用（人格来自 bot 的 SOUL.md）
       purpose: z.string().default(''),
       projectId: z.string().default(''),
       agent: z.string().default(''),
     })
-    const bot = BotSchema.parse(request.body)
+    const raw = BotSchema.parse(request.body)
+    const bot = {
+      botId: raw.botId,
+      botName: raw.botName,
+      groupId: raw.groupId || raw.orgId || '',
+      purpose: raw.purpose,
+      agent: raw.agent,
+    }
     await store.registerBot(bot)
-    await store.appendBotLedger(
-      `bot:${bot.botId} org=${bot.orgId || '-'} role=${bot.role || '-'}`
-    )
+    await store.appendBotLedger(`bot:${bot.botId} group=${bot.groupId || '-'}`)
     return { ok: true, botId: bot.botId }
   })
 

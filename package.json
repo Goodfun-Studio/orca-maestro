@@ -12,7 +12,11 @@
     "ledger:status": "npm run status -w packages/ledger",
     "ledger:test": "npm run test -w packages/ledger",
     "plugin:dev": "npm run dev -w packages/plugin",
-    "pi:install": "cp -r packages/pi-skill ~/.pi/agent/skills/pi-maestro && echo 'Pi skill installed'"
+    "pi:install": "cp -r packages/pi-skill ~/.pi/agent/skills/pi-maestro && echo 'Pi skill installed'",
+    "cli:link": "npm link -w packages/cli",
+    "cli:test": "npm run test -w packages/cli",
+    "migrate": "node packages/ledger/scripts/migrate.mjs",
+    "migrate:write": "node packages/ledger/scripts/migrate.mjs --write"
   },
   "engines": {
     "node": ">=20"

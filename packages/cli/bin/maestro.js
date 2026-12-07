@@ -1,0 +1,200 @@
+#!/usr/bin/env node
+// maestro — master 用的命令行（任意 agent 都能 shell 调用）
+//
+// 身份来源：从 cwd 向上找 .orca-maestro/master.json（多话题映射），
+// 或用 --topic / MAESTRO_TOPIC 指定话题。
+//
+// P1 只做只读命令：context / bots / queue
+// dispatch 在 P2 加（写入侧）
+
+import { readFile } from 'node:fs/promises'
+import { join, dirname, resolve } from 'node:path'
+import { homedir } from 'node:os'
+
+const LEDGER_DIR = process.env.ORCA_LEDGER_DIR || join(homedir(), '.orca-ledger')
+const MARKER = join('.orca-maestro', 'master.json')
+
+const argv = process.argv.slice(2)
+const cmd = argv[0]
+const flags = new Map()
+for (let i = 1; i < argv.length; i++) {
+  if (argv[i].startsWith('--')) {
+    const k = argv[i].slice(2)
+    const v = argv[i + 1] && !argv[i + 1].startsWith('--') ? argv[++i] : true
+    flags.set(k, v)
+  }
+}
+const asJson = flags.get('json') === true
+const topicFlag = flags.get('topic') || process.env.MAESTRO_TOPIC || null
+
+const die = (msg) => {
+  console.error(`maestro: ${msg}`)
+  process.exit(1)
+}
+
+// ---------- 身份 ----------
+
+async function readJSON(p) {
+  try {
+    return JSON.parse(await readFile(p, 'utf-8'))
+  } catch {
+    return null
+  }
+}
+
+async function findMarker() {
+  let dir = process.cwd()
+  for (let i = 0; i < 12; i++) {
+    const m = await readJSON(join(dir, MARKER))
+    if (m) return { marker: m, dir }
+    const up = dirname(dir)
+    if (up === dir) break
+    dir = up
+  }
+  return null
+}
+
+async function identity() {
+  const found = await findMarker()
+  if (!found) {
+    die(
+      `找不到 ${MARKER}（从 ${process.cwd()} 向上 12 层）。\n` +
+        `这不是一个被 maestro 交给 master 的目录；或在外面用 --topic <topicId>。`
+    )
+  }
+  const { marker, dir } = found
+  const topics = marker.topics || {}
+  const ids = Object.keys(topics)
+  const topicId = topicFlag || marker.default || (ids.length === 1 ? ids[0] : null)
+
+  if (!topicId) {
+    die(`master.json 里有 ${ids.length} 个话题，必须用 --topic 指定：${ids.join(', ')}`)
+  }
+  const entry = topics[topicId]
+  if (!entry?.token) {
+    die(`master.json 里没有话题 ${topicId} 的 token（现有：${ids.join(', ') || '无'}）`)
+  }
+  return { dir, topicId, token: entry.token, entry, marker }
+}
+
+// ---------- 台账 ----------
+
+async function ledgerBase() {
+  const port = (await readFile(join(LEDGER_DIR, 'port'), 'utf-8').catch(() => '')).trim()
+  if (!port) die('读不到台账端口（~/.orca-ledger/port）。台账没启动？')
+  return `http://127.0.0.1:${port}`
+}
+
+async function ledgerGet(path, token) {
+  const base = await ledgerBase()
+  const res = await fetch(`${base}${path}`, {
+    headers: { Authorization: `Bearer ${token}` },
+    signal: AbortSignal.timeout(8000),
+  })
+  const text = await res.text()
+  if (!res.ok) die(`台账 ${res.status}：${text.slice(0, 200)}`)
+  return text ? JSON.parse(text) : {}
+}
+
+// ---------- 命令 ----------
+
+async function cmdContext() {
+  const { dir, topicId, entry, marker } = await identity()
+  const out = {
+    cwd: process.cwd(),
+    masterDir: dir,
+    topicId,
+    groupId: entry.groupId || '',
+    projectId: entry.projectId || '',
+    chatId: entry.chatId || '',
+    topics: Object.keys(marker.topics || {}),
+    default: marker.default || null,
+  }
+  if (asJson) return console.log(JSON.stringify(out, null, 2))
+  console.log(`topic    ${out.topicId}`)
+  console.log(`group    ${out.groupId || '-'}`)
+  console.log(`project  ${out.projectId || '-'}`)
+  console.log(`chat     ${out.chatId || '-'}`)
+  console.log(`同一 bot 上的其他话题：${out.topics.filter((t) => t !== topicId).join(', ') || '无'}`)
+}
+
+async function cmdBots() {
+  const { topicId, token, entry } = await identity()
+  // 群成员由插件刷新到 group-members/<groupId>.json（无需 token）
+  const groupId = entry.groupId || ''
+  const members = (await readJSON(join(LEDGER_DIR, 'group-members', `${encodeURIComponent(groupId)}.json`))) || []
+
+  // 拿自己的 botId，好把 master 自己排除掉
+  const topic = await ledgerGet(`/topic/${topicId}`, token)
+  const selfId = topic?.topic?.masterBotId || ''
+  const workers = members.filter((m) => m.botId !== selfId)
+
+  if (asJson) return console.log(JSON.stringify({ topicId, groupId, workers }, null, 2))
+  if (!workers.length) {
+    console.log(`群组 ${groupId || '(未知)'} 里没有可派的 worker。`)
+    console.log(`（成员由 Orca 群组决定；插件会把它刷新到 ~/.orca-ledger/group-members/）`)
+  } else {
+    for (const w of workers) console.log(`${w.botId}\t${w.botName}`)
+  }
+}
+
+async function cmdQueue() {
+  const { topicId, token } = await identity()
+  const data = await ledgerGet(`/topic/${topicId}`, token)
+  const lines = (data.lines || []).map((l) => ({
+    lineId: l.id,
+    bot: l.botName || l.botId || '',
+    status: l.status,
+    rejectCount: l.rejectCount || 0,
+    evidence: (l.evidence || []).length,
+  }))
+  const out = { topicId, topicStatus: data.topic?.status, lines }
+  if (asJson) return console.log(JSON.stringify(out, null, 2))
+  console.log(`话题 ${topicId} · ${out.topicStatus}`)
+  if (!lines.length) return console.log('（还没有线）')
+  for (const l of lines) {
+    console.log(
+      `${l.lineId.padEnd(24)} ${String(l.status).padEnd(10)} ${l.bot || '-'}` +
+        (l.rejectCount ? `  打回 ${l.rejectCount}` : '') +
+        (l.evidence ? `  证据 ${l.evidence}` : '')
+    )
+  }
+}
+
+function usage() {
+  console.log(`maestro — master 的命令行
+
+用法：
+  maestro context             看本话题身份（topicId / group / project / chat）
+  maestro bots                看本群可派的 worker
+  maestro queue               看本话题的线与状态
+
+通用：
+  --topic <topicId>           指定话题（缺省用 master.json 的 default）
+  --json                      机器可读输出
+
+身份文件：从 cwd 向上找 .orca-maestro/master.json`)
+}
+
+// ---------- 入口 ----------
+
+const main = async () => {
+  switch (cmd) {
+    case 'context': return cmdContext()
+    case 'bots': return cmdBots()
+    case 'queue': return cmdQueue()
+    case undefined:
+    case '-h':
+    case '--help':
+    case 'help': return usage()
+    default:
+      console.error(`maestro: 未知命令 ${cmd}`)
+      usage()
+      process.exit(1)
+  }
+}
+
+main().catch((err) => {
+  console.error(`maestro: ${err.message}`)
+  process.exit(1)
+})

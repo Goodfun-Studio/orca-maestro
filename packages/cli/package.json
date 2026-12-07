@@ -1,0 +1,17 @@
+{
+  "name": "@orca-maestro/cli",
+  "version": "0.1.0",
+  "description": "master 用的命令行：context / bots / queue / dispatch",
+  "type": "module",
+  "bin": {
+    "maestro": "./bin/maestro.js"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "author": "Goodfun Studio",
+  "license": "MIT"
+}

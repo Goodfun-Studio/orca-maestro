@@ -210,6 +210,21 @@ async function listGroups() {
       g.members.push({ botId: b.botId, botName: b.botName, chatId: c.id })
     }
   }
+  // 顺手把成员落盘，给 maestro CLI 读（CLI 只有 master token，读不到台账的 /bots）
+  try {
+    const { mkdir, writeFile } = await import('node:fs/promises')
+    const dir = join(LEDGER_DIR, 'group-members')
+    await mkdir(dir, { recursive: true })
+    for (const g of Object.values(groups)) {
+      await writeFile(
+        join(dir, `${encodeURIComponent(`group:${g.title}`)}.json`),
+        JSON.stringify(g.members.map((m) => ({ botId: m.botId, botName: m.botName })), null, 2)
+      )
+    }
+  } catch (err) {
+    // 刷不进去不影响主流程
+  }
+
   return groups
 }
 
