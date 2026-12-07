@@ -480,3 +480,43 @@ test('复派同一条线：保留打回计数与证据', async (t) => {
   assert.equal(line.rejectCount, 1)
   assert.deepEqual(line.evidence, ['/tmp/a.txt'])
 })
+
+test('撤线：不参与收敛判断', async (t) => {
+  const tempDir = await mkdtemp(join(tmpdir(), 'ledger-test-'))
+  t.after(async () => { await rm(tempDir, { recursive: true, force: true }) })
+  const fastify = await createServer(tempDir)
+  await fastify.listen({ port: 0, host: '127.0.0.1' })
+  t.after(async () => { await fastify.close() })
+
+  const base = `http://127.0.0.1:${fastify.server.address().port}`
+  const token = (await readFile(join(tempDir, 'token'), 'utf-8')).trim()
+  const H = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+
+  await fetch(`${base}/topic`, { method: 'POST', headers: H,
+    body: JSON.stringify({ id: 'tp', goal: 'g', boundaries: '', acceptance: ['a'], status: 'running', createdAt: Date.now() }) })
+
+  for (const id of ['keep', 'drop']) {
+    await fetch(`${base}/topic/tp/line`, { method: 'POST', headers: H,
+      body: JSON.stringify({ id, topicId: 'tp', spec: 's', acceptance: ['a'], status: 'draft' }) })
+  }
+
+  // 撤掉 drop，再验收 keep → 话题应收敛
+  const ab = await fetch(`${base}/topic/tp/line/drop/abandon`, {
+    method: 'POST', headers: H, body: JSON.stringify({ reason: '被新线取代' }) })
+  assert.equal(ab.status, 200)
+
+  const acc = await (await fetch(`${base}/topic/tp/line/keep/accept`, {
+    method: 'POST', headers: H,
+    body: JSON.stringify({ reason: '达标', watcherVerdict: 'pass' }),
+  })).json()
+  assert.equal(acc.allAccepted, true)
+  assert.equal(acc.totalLines, 2) // 仍列出两行，但撤掉的不参与判断
+
+  const { topic } = await (await fetch(`${base}/topic/tp`, { headers: H })).json()
+  assert.equal(topic.status, 'done')
+
+  // 已验收的线不能撤
+  const deny = await fetch(`${base}/topic/tp/line/keep/abandon`, {
+    method: 'POST', headers: H, body: JSON.stringify({ reason: 'x' }) })
+  assert.equal(deny.status, 409)
+})

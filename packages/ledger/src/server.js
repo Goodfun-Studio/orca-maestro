@@ -45,7 +45,7 @@ const LineSchema = z.object({
   terminalId: z.string().optional(),
   path: z.string().nullable().optional(),
   agent: z.string().optional(),
-  status: z.enum(['draft', 'dispatched', 'running', 'reported', 'verifying', 'accepted', 'rejected', 'needs-owner']),
+  status: z.enum(['draft', 'dispatched', 'running', 'reported', 'verifying', 'accepted', 'rejected', 'needs-owner', 'abandoned']),
   rejectCount: z.number().default(0),
   overrideCount: z.number().default(0),
   evidence: z.array(z.string()).default([]),
@@ -874,6 +874,35 @@ async function createServer(ledgerDir = LEDGER_DIR) {
     return { ok: true }
   })
 
+  // POST /topic/:topicId/line/:lineId/abandon — 撤线（被新线取代/不再需要）
+  fastify.post('/topic/:topicId/line/:lineId/abandon', async (request, reply) => {
+    const { topicId, lineId } = request.params
+    const AbandonSchema = z.object({ reason: z.string().min(1) })
+    const body = AbandonSchema.parse(request.body)
+
+    const line = await store.getLine(topicId, lineId)
+    if (!line) return reply.code(404).send({ error: 'Line not found' })
+    if (line.status === 'accepted') return reply.code(409).send({ error: '已验收的线不能撤' })
+
+    line.status = 'abandoned'
+    line.abandonedAt = Date.now()
+    await store.saveLine(topicId, line)
+
+    await store.appendLedger(topicId, {
+      timestamp: Date.now(),
+      action: `abandon:${lineId}`,
+      target: lineId,
+      reason: body.reason,
+    })
+
+    const all = await store.listLines(topicId)
+    const live = all.filter((l) => l.status !== 'abandoned')
+    const allAccepted = live.length > 0 && live.every((l) => l.status === 'accepted')
+    if (allAccepted) await store.setTopicFields(topicId, { status: 'done' })
+
+    return { ok: true, lineId, allAccepted, liveLines: live.length }
+  })
+
   fastify.post('/topic/:topicId/line/:lineId/reject', async (request, reply) => {
     const { topicId, lineId } = request.params
     const RejectSchema = z.object({
@@ -937,7 +966,8 @@ async function createServer(ledgerDir = LEDGER_DIR) {
     })
 
     const lines = await store.listLines(topicId)
-    const allAccepted = lines.every(l => l.status === 'accepted')
+    const live = lines.filter((l) => l.status !== 'abandoned')
+    const allAccepted = live.length > 0 && live.every((l) => l.status === 'accepted')
     const needsOwnerAttention = line.overrideCount >= 2
 
     if (allAccepted) {
