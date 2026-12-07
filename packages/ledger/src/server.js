@@ -824,6 +824,7 @@ async function createServer(ledgerDir = LEDGER_DIR) {
       workspaceId: z.string().min(1),
       terminalId: z.string().nullable().optional(),
       path: z.string().nullable().optional(),
+      parentWorktreeId: z.string().nullable().optional(),
     })
     const body = DispatchSchema.parse(request.body)
 
@@ -835,6 +836,7 @@ async function createServer(ledgerDir = LEDGER_DIR) {
 
     line.workspaceId = body.workspaceId
     line.path = body.path ?? null
+    if (body.parentWorktreeId !== undefined) line.parentWorktreeId = body.parentWorktreeId
     if (body.terminalId) line.terminalId = body.terminalId
     if (line.status === 'draft') line.status = 'dispatched'
     await store.saveLine(topicId, line)
