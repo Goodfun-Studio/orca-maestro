@@ -39,7 +39,7 @@ const ORCA_BIN_CANDIDATES = [
   '/Applications/Orca.app/Contents/Resources/bin/orca',
 ].filter(Boolean)
 
-async function orcaCli(args, timeoutMs = 20000) {
+async function orcaCli(args, timeoutMs = 20000, extraEnv = null) {
   const { execFile } = await import('node:child_process')
   const bins = [...ORCA_BIN_CANDIDATES, 'orca']
   const errors = []
@@ -47,9 +47,8 @@ async function orcaCli(args, timeoutMs = 20000) {
     try {
       // Orca CLI 有些子命令会内部再 spawn `orca`，所以把它所在目录塞进 PATH
       const dir = bin.includes('/') ? dirname(bin) : ''
-      const env = dir
-        ? { ...process.env, PATH: `${dir}:${process.env.PATH || ''}` }
-        : process.env
+      const base = { ...process.env, ...(extraEnv || {}) }
+      const env = dir ? { ...base, PATH: `${dir}:${base.PATH || ''}` } : base
       return await new Promise((resolve, reject) => {
         execFile(bin, args, { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024, env }, (err, stdout) => {
           if (err) return reject(new Error(`${bin}: ${err.message}`))
@@ -293,6 +292,22 @@ async function announce(orgId, subject, body) {
 // 派活：orca worktree create（嵌套在项目 main 下）+ 写标记文件
 // ============================================================
 
+/** 这个 bot 当前有没有在飞的线（dispatched / running） */
+async function busyLineOf(l, botId, exceptTopicId = '') {
+  const { topicIds } = await l.call('/topics')
+  for (const t of topicIds) {
+    if (t === exceptTopicId) continue
+    try {
+      const { lines } = await l.call(`/topic/${t}`)
+      const busy = (lines || []).find(
+        (x) => x.botId === botId && ['dispatched', 'running'].includes(x.status)
+      )
+      if (busy) return { topicId: t, lineId: busy.id }
+    } catch {}
+  }
+  return null
+}
+
 /** 项目的 main worktree 路径（作为新建 worktree 的 parent） */
 async function mainWorktreeOf(projectId) {
   const res = await orcaCli(['worktree', 'ps', '--json'])
@@ -302,7 +317,7 @@ async function mainWorktreeOf(projectId) {
 }
 
 /** 建一条线的 worktree（嵌套在该项目的 main 下），返回 { id, path, parentWorktreeId } */
-async function createLineWorktree({ projectId, topicId, lineId, prompt, agent }) {
+async function createLineWorktree({ projectId, topicId, lineId, prompt, agent, launchAgent = true }) {
   const parentPath = await mainWorktreeOf(projectId)
   if (!parentPath) throw new Error(`找不到项目 ${projectId} 的 main worktree`)
 
@@ -319,8 +334,7 @@ async function createLineWorktree({ projectId, topicId, lineId, prompt, agent })
       '--repo', `id:${projectId}`,
       '--name', name,
       '--parent-worktree', `path:${parentPath}`,
-      '--agent', agent || 'pi',
-      '--prompt', prompt,
+      ...(launchAgent ? ['--agent', agent || 'pi', '--prompt', prompt] : []),
       '--json',
     ],
     180000
@@ -332,8 +346,20 @@ async function createLineWorktree({ projectId, topicId, lineId, prompt, agent })
   return { id: wt.id, path: wt.path, parentWorktreeId: wt.parentWorktreeId || '', name }
 }
 
-async function dispatchLine(orca, { projectId, topicId, lineId, botId, botName, role, spec, acceptance, agent }) {
+async function dispatchLine(orca, { projectId, topicId, lineId, botId, botName, role, spec, acceptance, agent, mode = 'bot' }) {
   const l = await ledger()
+
+  const useMode = mode === 'agent' ? 'agent' : 'bot'
+
+  // bot 模式：同一个 bot 同时只干一条线（他的 cwd 是共享的，并行会踩）
+  if (useMode === 'bot') {
+    const busy = await busyLineOf(await ledger(), botId, topicId)
+    if (busy) {
+      throw new Error(
+        `${botName || botId} 正在做 ${busy.topicId} 的 ${busy.lineId}，一个 bot 同时只能干一条线。换一个 worker 或等它空下来。`
+      )
+    }
+  }
 
   // 1. 台账建线 → 拿 per-dispatch token
   const created = await l.call(`/topic/${topicId}/line`, {
@@ -381,6 +407,7 @@ async function dispatchLine(orca, { projectId, topicId, lineId, botId, botName, 
     lineId,
     prompt,
     agent: agent || 'pi',
+    launchAgent: useMode === 'agent',
   })
 
   // 4. 写身份文件，供该 worktree 里的 agent 用 MCP 认领
@@ -404,7 +431,53 @@ async function dispatchLine(orca, { projectId, topicId, lineId, botId, botName, 
     }),
   }).catch(() => {})
 
-  return { workspaceId: wt.id, lineId, path: wt.path, parentWorktreeId: wt.parentWorktreeId, name: wt.name }
+  let chatId = ''
+  if (useMode === 'bot') {
+    const body = [
+      `你被派了一条线，在下面的 worktree 里干活。`,
+      '',
+      `- topicId: \`${topicId}\``,
+      `- lineId: \`${lineId}\``,
+      `- worktree: \`${wt.path}\``,
+      `- 分支: \`${wt.name}\``,
+      '',
+      '## 任务',
+      spec,
+      '',
+      '## 验收标准（逐条必须可验证）',
+      ...acceptance.map((a, i) => `${i + 1}. ${a}`),
+      '',
+      '## 怎么做',
+      '1. `cd` 进上面那个 worktree 再干活（所有命令都在这个目录下跑）',
+      '2. 只改任务范围内的文件；补测试；跑验收标准里写明的命令',
+      '3. 干完在这个 worktree 里跑：',
+      '     maestro report --summary "做了什么 + 怎么证明它对" \\',
+      '       --evidence <文件绝对路径> --command "<实际跑过的命令>"',
+      '   （身份自动从 `.orca-maestro/line.json` 读，不需要 token）',
+      '4. 卡住就问，不要瞎猜；做不到就用 --outcome failed 并写清原因',
+      '',
+      '不回报 = 这条线一直停在 dispatched。',
+    ].join('\n')
+
+    // 交给真 bot：开一个该线的专属 chat 并投递
+    chatId = await createTopicChat({
+      orca,
+      projectId,
+      botName,
+      subject: `${lineId} · ${spec.slice(0, 40)}`,
+      body,
+    }).catch(() => '')
+  }
+
+  return {
+    workspaceId: wt.id,
+    lineId,
+    path: wt.path,
+    parentWorktreeId: wt.parentWorktreeId,
+    name: wt.name,
+    mode: useMode,
+    chatId,
+  }
 }
 
 // ============================================================
@@ -530,30 +603,72 @@ async function firstGitProject(orca) {
   return res.projects.find((p) => p.kind === 'git' && !p.hidden) || null
 }
 
-/** 在 master bot 上开一个专属 chat：返回 chatId（靠前后 chats diff 认出来） */
-async function createTopicChat(masterBotName, subject, body) {
-  const chatsOf = async () => {
-    const res = await orcaCli(['bot', 'chats', '--bot', masterBotName, '--json'])
-    return (res?.result?.chats ?? res?.chats ?? []).map((c) => c.id)
+/** 插件进程没有会话身份，发 orchestration 消息需要借一个终端 handle */
+async function ensureSenderTerminal(orca, projectId) {
+  const mainPath = await mainWorktreeOf(projectId)
+  const list = await orca.host.call('workspace.list', {})
+  const ws = list.workspaces.find((w) => w.path === mainPath)
+  if (!ws) throw new Error(`找不到项目主工作区（${mainPath || projectId}）`)
+
+  const key = `sender:${ws.id}`
+  const cached = await orca.storage.get(key)
+  const tl = await orca.host.call('terminal.list', { workspaceId: ws.id }).catch(() => null)
+  if (cached && tl?.terminals?.some((t) => t.id === cached)) return cached
+
+  let handle = tl?.terminals?.[0]?.id
+  if (!handle) {
+    const created = await orca.host.call('terminal.create', { workspaceId: ws.id, title: 'maestro' })
+    handle = created.terminalId
   }
-  const before = new Set(await chatsOf().catch(() => []))
+  await orca.storage.set(key, handle)
+  return handle
+}
 
-  await orcaCli([
-    'orchestration', 'send',
-    '--to', `bot:${masterBotName}`,
-    '--chat', 'new',
-    '--type', 'handoff',
-    '--subject', subject,
-    '--body', body,
-    '--json',
-  ])
+/** 在 master bot 上开一个专属 chat：返回 chatId（靠前后 chats diff 认出来） */
+async function createTopicChat({ orca, projectId, botName, subject, body }) {
+  const chatsOf = async () => {
+    const res = await orcaCli(['bot', 'chats', '--bot', botName, '--json'])
+    return (res?.result?.chats ?? res?.chats ?? []).map((c) => ({ id: c.id, title: c.title }))
+  }
+  const before = new Set((await chatsOf().catch(() => [])).map((c) => c.id))
 
-  for (let i = 0; i < 8; i++) {
+  // 插件没有会话身份：借一个终端 handle，并剥掉可能继承来的 session 变量
+  const env = { ...process.env }
+  delete env.ORCA_AGENT_SESSION_ID
+  delete env.ORCA_SESSION_ID
+  delete env.ORCA_STRUCTURED_SESSION
+
+  try {
+    const from = await ensureSenderTerminal(orca, projectId)
+    await orcaCli(
+      [
+        'orchestration', 'send',
+        '--to', `bot:${botName}`,
+        '--chat', 'new',
+        '--type', 'handoff',
+        '--subject', subject,
+        '--body', body,
+        '--from', from,
+        '--json',
+      ],
+      60000,
+      env
+    )
+  } catch (err) {
+    console.error(`[maestro] send 到 ${botName} 失败：${err.message}`)
+    return ''
+  }
+
+  for (let i = 0; i < 30; i++) {
     const after = await chatsOf().catch(() => [])
-    const fresh = after.filter((id) => !before.has(id))
-    if (fresh.length) return fresh[fresh.length - 1]
+    const fresh = after.filter((c) => !before.has(c.id))
+    if (fresh.length) return fresh[fresh.length - 1].id
     await new Promise((r) => setTimeout(r, 400))
   }
+  const all = await chatsOf().catch(() => [])
+  const byTitle = all.filter((c) => String(c.title || '').includes(subject.slice(0, 12)))
+  if (byTitle.length) return byTitle[byTitle.length - 1].id
+  console.error(`[maestro] 没能认出 ${botName} 上新建的 chat（subject=${subject}）`)
   return ''
 }
 
@@ -628,7 +743,13 @@ async function openTopicForGroup(orca, { groupId, projectId, goal, boundaries, a
     '- 每条线的 --acceptance 必须能被执行成命令；答不上就别派',
   ].filter(Boolean).join('\n')
 
-  const chatId = await createTopicChat(masterBotName, g.slice(0, 60), body)
+  const chatId = await createTopicChat({
+    orca,
+    projectId: useProject,
+    botName: masterBotName,
+    subject: g.slice(0, 60),
+    body,
+  })
 
   if (chatId) {
     await l.call(`/topic/${topicId}/master-chat`, {
@@ -723,7 +844,13 @@ async function ensureMasterChat(orca, topicId) {
     '- 你不动代码、不建 worktree、不自己跑验收',
   ].filter(Boolean).join('\n')
 
-  const chatId = await createTopicChat(masterBotName, String(topic.goal).slice(0, 60), body)
+  const chatId = await createTopicChat({
+    orca,
+    projectId: topic.projectId,
+    botName: masterBotName,
+    subject: String(topic.goal).slice(0, 60),
+    body,
+  })
   if (chatId) {
     await l.call(`/topic/${topicId}/master-chat`, {
       method: 'POST',

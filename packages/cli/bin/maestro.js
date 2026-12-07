@@ -13,6 +13,7 @@ import { homedir } from 'node:os'
 
 const LEDGER_DIR = process.env.ORCA_LEDGER_DIR || join(homedir(), '.orca-ledger')
 const MARKER = join('.orca-maestro', 'master.json')
+const WORKER_MARKER = join('.orca-maestro', 'line.json')
 
 const argv = process.argv.slice(2)
 const cmd = argv[0]
@@ -46,7 +47,9 @@ async function findMarker() {
   let dir = process.cwd()
   for (let i = 0; i < 12; i++) {
     const m = await readJSON(join(dir, MARKER))
-    if (m) return { marker: m, dir }
+    if (m) return { marker: m, dir, kind: 'master' }
+    const w = await readJSON(join(dir, WORKER_MARKER))
+    if (w) return { marker: w, dir, kind: 'worker' }
     const up = dirname(dir)
     if (up === dir) break
     dir = up
@@ -55,6 +58,21 @@ async function findMarker() {
 }
 
 async function identity() {
+  // worker 模式：--token + --line + --topic 显式给出，不依赖 master.json
+  const explicitToken = flags.get('token')
+  const explicitLine = flags.get('line')
+  if (explicitToken && explicitLine) {
+    if (!topicFlag) die('worker 模式需要 --topic <topicId>')
+    return {
+      dir: process.cwd(),
+      topicId: topicFlag,
+      lineId: explicitLine,
+      token: explicitToken,
+      entry: {},
+      marker: {},
+    }
+  }
+
   const found = await findMarker()
   if (!found) {
     die(
@@ -62,7 +80,24 @@ async function identity() {
         `这不是一个被 maestro 交给 master 的目录；或在外面用 --topic <topicId>。`
     )
   }
-  const { marker, dir } = found
+  const { marker, dir, kind } = found
+
+  // worker marker（.orca-maestro/line.json）：自带 lineId + lineToken
+  if (kind === 'worker') {
+    if (!marker.lineId || !marker.lineToken || !marker.topicId) {
+      die('.orca-maestro/line.json 缺 lineId/lineToken/topicId')
+    }
+    return {
+      dir,
+      kind: 'worker',
+      topicId: topicFlag || marker.topicId,
+      lineId: marker.lineId,
+      token: marker.lineToken,
+      entry: marker,
+      marker,
+    }
+  }
+
   const topics = marker.topics || {}
   const ids = Object.keys(topics)
   const topicId = topicFlag || marker.default || (ids.length === 1 ? ids[0] : null)
@@ -215,6 +250,37 @@ async function cmdDispatch() {
   console.log(`已申报 ${lineId} → ${bot.botName}（插件会在数秒内建 worktree）`)
 }
 
+async function cmdReport() {
+  const id = await identity()
+  const lineId = flags.get('line') || id.lineId
+  const token = flags.get('token') || id.token
+  const topicId = topicFlag || id.topicId
+  if (!lineId) die('认不出 lineId：请在 worktree 里跑，或用 --line')
+  if (!token) die('认不出 token：请在 worktree 里跑，或用 --token')
+  if (!topicId) die('认不出 topicId：请在 worktree 里跑，或用 --topic')
+
+  const outcome = flags.get('outcome') || 'ok'
+  const summary = flags.get('summary')
+  if (!summary) die('缺少 --summary "<做了什么 / 怎么证明>"')
+  if (!['ok', 'failed'].includes(outcome)) die('--outcome 只能是 ok 或 failed')
+
+  const evidence = []
+  const commands = []
+  for (let i = 1; i < argv.length - 1; i++) {
+    if (argv[i] === '--evidence') evidence.push(argv[i + 1])
+    if (argv[i] === '--command') commands.push(argv[i + 1])
+  }
+
+  const res = await ledgerPost(`/topic/${topicId}/line/${lineId}/report`, token, {
+    outcome,
+    summary,
+    evidence,
+    commands,
+  })
+  if (asJson) return console.log(JSON.stringify({ topicId, lineId, ...res }, null, 2))
+  console.log(`已回报 ${lineId}（${outcome}）`)
+}
+
 function usage() {
   console.log(`maestro — master 的命令行
 
@@ -224,6 +290,10 @@ function usage() {
   maestro queue               看本话题的线与状态
   maestro dispatch            申报一条线（只排队，插件建 worktree）
       --line <id> --bot <id|名字> --spec "..." --acceptance "..." [--acceptance "..."]
+  maestro report              回报一条线（worker 用）
+      cd 进派给你的 worktree 后直接跑（身份从 .orca-maestro/line.json 读，无需传 token）
+      --summary "..." [--outcome ok|failed] [--evidence <path>]... [--command "<命令>"]...
+      （显式覆盖身份可用 --topic/--line/--token）
 
 通用：
   --topic <topicId>           指定话题（缺省用 master.json 的 default）
@@ -240,6 +310,7 @@ const main = async () => {
     case 'bots': return cmdBots()
     case 'queue': return cmdQueue()
     case 'dispatch': return cmdDispatch()
+    case 'report': return cmdReport()
     case undefined:
     case '-h':
     case '--help':

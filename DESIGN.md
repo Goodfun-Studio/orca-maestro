@@ -118,6 +118,22 @@ Orca 的项目结构是四层，且**存在两套 id 命名空间**：
 └─────────────────────────────────────────────────────────┘
 ```
 
+### 5.0 worker 的两种派活模式
+
+Orca 没有「把已有 bot 派到某个 worktree」的能力（`orca bot` 无此命令），所以 worker 有两种形态：
+
+| 模式 | 派出去的是什么 | 隔离 | 并行 | bot 的 SOUL/MEMORY/工具 |
+|---|---|---|---|---|
+| **`bot`（默认）** | handoff 给 worker bot 的 chat，让它 `cd` 进 worktree 干活 | 中（靠 cd） | 一个 bot 同时一条线 | ✅ 用得到 |
+| `agent` | 新 agent + 把 bot 的 SOUL 贴进 prompt | 强（独立 worktree） | 不受 bot 数限制 | ❌ 只借了人格 |
+
+- 两种模式**都由插件建 worktree**（agent 拿不到 `workspace.create`）
+- `bot` 模式下 worktree 不带 `--agent`；身份由 worktree 里的 `.orca-maestro/line.json` 提供，
+  bot 在 worktree 里跑 `maestro report --summary ...` 就会自动认领（token 不进对话）
+- `bot` 模式有忙闲守卫：同一个 bot 有 `dispatched/running` 的线时拒绝再派
+- 插件进程没有会话身份，发 orchestration 消息要 `--from <终端 handle>`
+  并剥掉 `ORCA_AGENT_SESSION_ID` 等变量（否则报 `no_active_sender_terminal` 或 `consumer_fenced`）
+
 ### 5.1 为什么 master 走 CLI 而不是 MCP
 
 - 插件 MCP 对 bot 不可达（已实测）
