@@ -671,6 +671,99 @@ async function pollDispatchQueue(orca) {
 }
 
 // ============================================================
+// 台账守护 + 静默告警
+// ============================================================
+
+const WATCHDOG_EVERY_MS = 15000
+const STALE_MINUTES = 20          // 一条线 dispatched/running 超过这么久算静默
+const STALE_SCAN_EVERY_MS = 60000
+
+let watchdogBusy = false
+let staleScanBusy = false
+
+/** 用户手动停了台账就别自动拉起；手动启动会清掉这个标记 */
+async function ledgerWatchdog(orca) {
+  if (watchdogBusy) return
+  watchdogBusy = true
+  try {
+    const manualStop = await orca.storage.get('ledger.manualStop').catch(() => false)
+    if (manualStop) return
+
+    const st = await ledgerStatus()
+    if (st.running) return
+
+    orca.log('ledger 不在，尝试拉起…')
+    try {
+      const res = await startLedgerProcess()
+      orca.log(`ledger 已恢复（${res.port}）`)
+      await orca.host.call('notifications.show', {
+        title: 'Maestro',
+        body: `台账曾中断，已自动拉起（${res.port}）`,
+      })
+    } catch (err) {
+      orca.log(`ledger 拉起失败：${err.message}`)
+    }
+  } catch {
+  } finally {
+    watchdogBusy = false
+  }
+}
+
+/** 静默线扫描：dispatched/running 太久没动静 → 状态栏 + 通知（每条只提醒一次） */
+async function scanStaleLines(orca) {
+  if (staleScanBusy) return
+  staleScanBusy = true
+  try {
+    const l = await ledger()
+    const { topicIds } = await l.call('/topics')
+    const now = Date.now()
+    const stale = []
+    for (const t of topicIds) {
+      const { lines } = await l.call(`/topic/${t}`)
+      for (const line of lines || []) {
+        if (!['dispatched', 'running'].includes(line.status)) continue
+        const since = line.dispatchedAt || line.createdAt || 0
+        if (!since) continue
+        const mins = Math.round((now - since) / 60000)
+        if (mins >= STALE_MINUTES) stale.push({ topicId: t, lineId: line.id, mins, bot: line.botName || '' })
+      }
+    }
+
+    if (stale.length) {
+      orca.log(`静默线 ${stale.length} 条：` + stale.map((x) => `${x.lineId}(${x.mins}m)`).join(', '))
+    }
+
+    const notifiedKey = 'staleNotified'
+    const notified = (await orca.storage.get(notifiedKey).catch(() => null)) || {}
+    for (const s of stale) {
+      const k = `${s.topicId}/${s.lineId}`
+      const prev = notified[k]
+      // 同一条线 20 分钟内不重复提醒
+      if (prev && now - prev < 20 * 60 * 1000) continue
+      notified[k] = now
+      await orca.host.call('notifications.show', {
+        title: 'Maestro',
+        body: `${s.lineId}（${s.bot || 'worker'}）已 ${s.mins} 分钟没回报，可能卡住了`,
+      }).catch(() => {})
+    }
+    // 清掉已不再静默的记录
+    for (const k of Object.keys(notified)) {
+      if (!stale.find((s) => `${s.topicId}/${s.lineId}` === k)) delete notified[k]
+    }
+    await orca.storage.set(notifiedKey, notified).catch(() => {})
+
+    await orca.host.call('statusBar.update', {
+      id: 'needs-you',
+      text: stale.length ? `Master ⚠${stale.length}` : 'Maestro',
+      tone: stale.length ? 'warning' : 'neutral',
+    }).catch(() => {})
+  } catch {
+  } finally {
+    staleScanBusy = false
+  }
+}
+
+// ============================================================
 // 收件箱：普通会话里聊出话题后，用文件投递（普通会话没有 token）
 // 目录：~/.orca-maestro/inbox → 插件校验并执行 → done/ 或 failed/
 // ============================================================
@@ -1021,6 +1114,11 @@ export default async function activate(orca) {
     pollDispatchQueue(orca).catch(() => {})
     processInbox(orca).catch(() => {})
   }, POLL_MS)
+
+  const watchdogTimer = setInterval(() => ledgerWatchdog(orca).catch(() => {}), WATCHDOG_EVERY_MS)
+  const staleTimer = setInterval(() => scanStaleLines(orca).catch(() => {}), STALE_SCAN_EVERY_MS)
+  watchdogTimer.unref?.()
+  staleTimer.unref?.()
   pollDispatchQueue(orca).catch(() => {})
   processInbox(orca).catch(() => {})
 
@@ -1030,10 +1128,15 @@ export default async function activate(orca) {
   orca.panels.handle('ledger.status', async () => ledgerStatus())
 
   // Ledger 启动
-  orca.panels.handle('ledger.start', async () => startLedgerProcess())
+  orca.panels.handle('ledger.start', async () => {
+    await orca.storage.set('ledger.manualStop', false).catch(() => {})
+    return await startLedgerProcess()
+  })
 
   // Ledger 停止
   orca.panels.handle('ledger.stop', async () => {
+    // 手动停：告诉 watchdog 别自动拉起
+    await orca.storage.set('ledger.manualStop', true).catch(() => {})
     const status = await ledgerStatus()
     if (!status.running) return { ok: true, alreadyStopped: true }
     const token = (await readFile(join(LEDGER_DIR, 'token'), 'utf-8')).trim()

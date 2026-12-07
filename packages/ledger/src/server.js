@@ -50,6 +50,8 @@ const LineSchema = z.object({
   overrideCount: z.number().default(0),
   evidence: z.array(z.string()).default([]),
   verdict: z.enum(['pass', 'fail']).optional(),
+  dispatchedAt: z.number().optional(),   // 派活时刻（静默告警用）
+  reportedAt: z.number().optional(),
 })
 
 const LedgerEntrySchema = z.object({
@@ -732,6 +734,7 @@ async function createServer(ledgerDir = LEDGER_DIR) {
     }
 
     line.status = 'reported'
+    line.reportedAt = Date.now()
     line.evidence = [...line.evidence, ...body.evidence]
     await store.saveLine(topicId, line)
 
@@ -842,6 +845,7 @@ async function createServer(ledgerDir = LEDGER_DIR) {
 
     if (body.workspaceId) line.workspaceId = body.workspaceId
     line.path = body.path ?? null
+    line.dispatchedAt = line.dispatchedAt || Date.now()
     if (body.parentWorktreeId !== undefined) line.parentWorktreeId = body.parentWorktreeId
     if (body.terminalId) line.terminalId = body.terminalId
     if (line.status === 'draft') line.status = 'dispatched'

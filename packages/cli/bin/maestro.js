@@ -131,17 +131,27 @@ async function ledgerGet(path, token) {
   return text ? JSON.parse(text) : {}
 }
 
-async function ledgerPost(path, token, body) {
+async function ledgerPost(path, token, body, attempts = 3) {
   const base = await ledgerBase()
-  const res = await fetch(`${base}${path}`, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify(body ?? {}),
-    signal: AbortSignal.timeout(10000),
-  })
-  const text = await res.text()
-  if (!res.ok) die(`台账 ${res.status}：${text.slice(0, 300)}`)
-  return text ? JSON.parse(text) : {}
+  let lastErr = ''
+  for (let i = 0; i < attempts; i++) {
+    try {
+      const res = await fetch(`${base}${path}`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(body ?? {}),
+        signal: AbortSignal.timeout(15000),
+      })
+      const text = await res.text()
+      if (res.ok) return text ? JSON.parse(text) : {}
+      if (res.status >= 400 && res.status < 500) die(`台账 ${res.status}：${text.slice(0, 300)}`)
+      lastErr = `${res.status}: ${text.slice(0, 200)}`
+    } catch (err) {
+      lastErr = err.message
+    }
+    if (i < attempts - 1) await new Promise((r) => setTimeout(r, 800 * (i + 1)))
+  }
+  die(`台账不可达（已重试 ${attempts} 次）：${lastErr}\n先用 orca-ledger status 看看，或稍后重跑。`)
 }
 
 // ---------- 命令 ----------

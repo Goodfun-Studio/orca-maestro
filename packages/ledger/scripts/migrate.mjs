@@ -115,10 +115,30 @@ async function main() {
     }
   }
 
+  // ---------- 3b. 线：补 dispatchedAt（静默告警依赖它） ----------
+  const { stat } = await import('node:fs/promises')
+  const lineEdits = []
+  for (const t of dirs) {
+    const linesDir = join(LEDGER_DIR, t, 'lines')
+    const files = await readdir(linesDir).catch(() => [])
+    for (const f of files) {
+      if (!f.endsWith('.json')) continue
+      const lp = join(linesDir, f)
+      const line = await readJSON(lp)
+      if (!line) continue
+      if (!['dispatched', 'running'].includes(line.status)) continue
+      if (line.dispatchedAt) continue
+      const st = await stat(lp).catch(() => null)
+      const at = st ? Math.round(st.mtimeMs) : Date.now()
+      lineEdits.push({ id: `${t}/${f}`, path: lp, patch: { dispatchedAt: at } })
+      action('write', `${t}/${f}：补 dispatchedAt=${new Date(at).toISOString().slice(11, 16)}`)
+    }
+  }
+
   // ---------- 落盘 ----------
   log('')
   if (!WRITE) {
-    log(`干跑结束：groups ${orgs.length} → ${nextGroups.length}；bots ${nextBots.length}；topic 待补 ${topicEdits.length}`)
+    log(`干跑结束：groups ${orgs.length} → ${nextGroups.length}；bots ${nextBots.length}；topic 待补 ${topicEdits.length}；线待补 ${lineEdits.length}`)
     return
   }
 
@@ -135,6 +155,11 @@ async function main() {
   await writeFile(groupsPath, JSON.stringify(nextGroups, null, 2))
   await writeFile(botsPath, JSON.stringify(nextBots, null, 2))
 
+  for (const e of lineEdits) {
+    const line = await readJSON(e.path)
+    await writeFile(e.path, JSON.stringify({ ...line, ...e.patch }, null, 2))
+  }
+
   for (const e of topicEdits) {
     await backup(e.path)
     const topic = await readJSON(e.path)
@@ -143,7 +168,7 @@ async function main() {
     await writeFile(e.path, JSON.stringify(next, null, 2))
   }
 
-  log(`完成：groups ${nextGroups.length}，bots ${nextBots.length}，topic 补写 ${topicEdits.length}`)
+  log(`完成：groups ${nextGroups.length}，bots ${nextBots.length}，topic 补写 ${topicEdits.length}，线补写 ${lineEdits.length}`)
   log('原 orgs.json 保留未删（新代码不再读它）')
 }
 

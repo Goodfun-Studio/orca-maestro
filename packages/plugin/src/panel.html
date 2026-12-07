@@ -260,6 +260,12 @@ function renderBoard() {
       const total = lines.length
       const accepted = lines.filter((l) => l.status === 'accepted').length
       const rejects = lines.reduce((n, l) => n + (l.rejectCount || 0), 0)
+      const now = Date.now()
+      const stale = lines.filter((l) => {
+        if (!['dispatched', 'running'].includes(l.status)) return false
+        const since = l.dispatchedAt || 0
+        return since && now - since > 20 * 60 * 1000
+      })
       const done = topic.status === 'done'
       const pct = total ? Math.round((accepted / total) * 100) : 0
       const master = state.bots.find((b) => b.botId === topic.masterBotId)?.botName || '-'
@@ -272,7 +278,9 @@ function renderBoard() {
           ${statusPill}
         </div>
         <div class="topicMeta">
-          ${accepted}/${total} 线${rejects ? ` · <span style="color:#ef4444">打回 ${rejects}</span>` : ''}
+          ${accepted}/${total} 线${rejects ? ` · <span style="color:#ef4444">打回 ${rejects}</span>` : ''}${
+            stale.length ? ` · <span style="color:#f59e0b">⚠ ${stale.length} 条静默</span>` : ''
+          }
           · master ${esc(master)}
           · <code>${esc(topic.id)}</code>
         </div>
