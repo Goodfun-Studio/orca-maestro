@@ -130,7 +130,10 @@ Orca 没有「把已有 bot 派到某个 worktree」的能力（`orca bot` 无�
 - 两种模式**都由插件建 worktree**（agent 拿不到 `workspace.create`）
 - `bot` 模式下 worktree 不带 `--agent`；身份由 worktree 里的 `.orca-maestro/line.json` 提供，
   bot 在 worktree 里跑 `maestro report --summary ...` 就会自动认领（token 不进对话）
-- `bot` 模式有忙闲守卫：同一个 bot 有 `dispatched/running` 的线时拒绝再派
+- `bot` 模式的容量约束交给**队列**：同一 bot 有 `dispatched/running` 的线时，
+  新申报的线留在 `pending`，等它空下来再执行——**不拒绝、不改派**
+  （分配依据是角色/能力，忙闲只是容量；为了疏通而改派给不对口的 bot 是错的）
+- `maestro bots` 会显示每个 bot 空闲/忙（忙时给出 lineId）与擅长什么（来自它的 purpose）
 - 插件进程没有会话身份，发 orchestration 消息要 `--from <终端 handle>`
   并剥掉 `ORCA_AGENT_SESSION_ID` 等变量（否则报 `no_active_sender_terminal` 或 `consumer_fenced`）
 

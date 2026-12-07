@@ -167,23 +167,38 @@ async function cmdContext() {
 }
 
 async function cmdBots() {
-  const { topicId, token, entry } = await identity()
-  // 群成员由插件刷新到 group-members/<groupId>.json（无需 token）
+  const id = await identity()
+  const { topicId, token, entry } = id
   const groupId = entry.groupId || ''
   const members = (await readJSON(join(LEDGER_DIR, 'group-members', `${encodeURIComponent(groupId)}.json`))) || []
 
-  // 拿自己的 botId，好把 master 自己排除掉
   const topic = await ledgerGet(`/topic/${topicId}`, token)
   const selfId = topic?.topic?.masterBotId || ''
-  const workers = members.filter((m) => m.botId !== selfId)
+
+  // 忙碌状态：读台账所有话题的线（master token 只能读本话题，所以用插件刷的 busy 快照）
+  const busyMap = (await readJSON(join(LEDGER_DIR, 'group-members', `${encodeURIComponent(groupId)}.busy.json`))) || {}
+
+  const workers = members
+    .filter((m) => m.botId !== selfId)
+    .map((m) => ({
+      botId: m.botId,
+      botName: m.botName,
+      purpose: m.purpose || '',
+      busy: busyMap[m.botId] || null,
+    }))
 
   if (asJson) return console.log(JSON.stringify({ topicId, groupId, workers }, null, 2))
   if (!workers.length) {
     console.log(`群组 ${groupId || '(未知)'} 里没有可派的 worker。`)
-    console.log(`（成员由 Orca 群组决定；插件会把它刷新到 ~/.orca-ledger/group-members/）`)
-  } else {
-    for (const w of workers) console.log(`${w.botId}\t${w.botName}`)
+    return
   }
+  for (const w of workers) {
+    const state = w.busy ? `忙 · ${w.busy.lineId}` : '空闲'
+    const who = (w.purpose || '-').replace(/\s+/g, ' ').slice(0, 46)
+    console.log(`${w.botId}\t${w.botName}\t${state}\t${who}`)
+  }
+  console.log('')
+  console.log('按角色选人。目标 bot 忙没关系——那条线会自动排队，等它空下来再跑。')
 }
 
 async function cmdQueue() {

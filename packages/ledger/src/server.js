@@ -429,7 +429,7 @@ async function createServer(ledgerDir = LEDGER_DIR) {
       lineId: z.string().min(1),
       botId: z.string().min(1),
       botName: z.string().default(''),
-      role: z.string().min(1),
+      role: z.string().default(''),   // 不再使用
       spec: z.string().min(1),
       acceptance: z.array(z.string().min(1)).min(1),
       agent: z.string().default('pi'),

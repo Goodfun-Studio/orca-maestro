@@ -220,7 +220,7 @@ async function listGroups() {
     for (const c of chats) {
       if (!String(c.id).startsWith(GROUP_PREFIX)) continue
       const g = (groups[c.title] ||= { title: c.title, members: [] })
-      g.members.push({ botId: b.botId, botName: b.botName, chatId: c.id })
+      g.members.push({ botId: b.botId, botName: b.botName, purpose: b.purpose || '', chatId: c.id })
     }
   }
   // 顺手把成员落盘，给 maestro CLI 读（CLI 只有 master token，读不到台账的 /bots）
@@ -228,11 +228,31 @@ async function listGroups() {
     const { mkdir, writeFile } = await import('node:fs/promises')
     const dir = join(LEDGER_DIR, 'group-members')
     await mkdir(dir, { recursive: true })
+    // 每个 bot 当前在飞的线（给 master 看 ETA，不是用来改派的）
+    const busy = {}
+    try {
+      const l = await ledger()
+      const { topicIds } = await l.call('/topics')
+      for (const t of topicIds) {
+        const { lines } = await l.call(`/topic/${t}`)
+        for (const line of lines || []) {
+          if (!['dispatched', 'running'].includes(line.status)) continue
+          if (line.botId && !busy[line.botId]) {
+            busy[line.botId] = { topicId: t, lineId: line.id }
+          }
+        }
+      }
+    } catch {}
+
     for (const g of Object.values(groups)) {
+      const key = encodeURIComponent(`group:${g.title}`)
       await writeFile(
-        join(dir, `${encodeURIComponent(`group:${g.title}`)}.json`),
-        JSON.stringify(g.members.map((m) => ({ botId: m.botId, botName: m.botName })), null, 2)
+        join(dir, `${key}.json`),
+        JSON.stringify(g.members.map((m) => ({ botId: m.botId, botName: m.botName, purpose: m.purpose || '' })), null, 2)
       )
+      const mine = {}
+      for (const m of g.members) if (busy[m.botId]) mine[m.botId] = busy[m.botId]
+      await writeFile(join(dir, `${key}.busy.json`), JSON.stringify(mine, null, 2))
     }
   } catch (err) {
     // 刷不进去不影响主流程
@@ -354,13 +374,12 @@ async function dispatchLine(orca, { projectId, topicId, lineId, botId, botName, 
   const useTarget = ['worktree', 'pr', 'none'].includes(target) ? target : 'worktree'
   if (useTarget === 'pr' && !pr) throw new Error('target=pr 需要 pr 号')
 
-  // bot 模式：同一个 bot 同时只干一条线（他的 cwd 是共享的，并行会踩）
+  // bot 模式：同一 bot 一次只跑一条线（cwd 共享，并行会踩）。
+  // 这里只做执行前的最后一道保险：正常路径由队列按 bot 排队，不会走到这。
   if (useMode === 'bot') {
     const busy = await busyLineOf(await ledger(), botId, topicId)
     if (busy) {
-      throw new Error(
-        `${botName || botId} 正在做 ${busy.topicId} 的 ${busy.lineId}，一个 bot 同时只能干一条线。换一个 worker 或等它空下来。`
-      )
+      throw new Error(`${botName || botId} 正忙（${busy.lineId}），应由队列排队而不是直接派`)
     }
   }
 
@@ -597,6 +616,16 @@ async function pollDispatchQueue(orca) {
     const { pending } = await l.call('/dispatch/pending')
     for (const { topicId, request } of pending) {
       const base = `/dispatch/${topicId}/${request.id}`
+
+      // 容量约束：同一 bot 一次只跑一条线。忙就留 pending（排队），不拒绝、不改派
+      const busy = await busyLineOf(l, request.botId, topicId).catch(() => null)
+      if (busy) {
+        orca.log(
+          `queued ${request.lineId}: ${request.botName || request.botId} 正忙（${busy.lineId}）`
+        )
+        continue
+      }
+
       // 先领，避免并发重复执行
       try {
         await l.call(`${base}/claim`, { method: 'POST', body: '{}' })
@@ -798,6 +827,7 @@ async function openTopicForGroup(orca, { groupId, projectId, goal, boundaries, a
     '## 规则',
     '- 你不动代码、不建 worktree、不自己跑验收',
     '- 每条线的 --acceptance 必须能被执行成命令；答不上就别派',
+    '- **按角色/能力选人**，不要因为某个 bot 忙就改派给不对口的 bot——忙的话那条线会自动排队',
   ].filter(Boolean).join('\n')
 
   const chatId = await createTopicChat({
@@ -899,6 +929,7 @@ async function ensureMasterChat(orca, topicId) {
     '',
     '## 规则',
     '- 你不动代码、不建 worktree、不自己跑验收',
+    '- **按角色/能力选人**；目标 bot 忙不用改派，排队即可',
   ].filter(Boolean).join('\n')
 
   const chatId = await createTopicChat({
@@ -1284,16 +1315,30 @@ export default async function activate(orca) {
   })
 
   // 派活
+  // 补派：只入队，执行统一由队列做（与 master 的 maestro dispatch 同一条路）
   orca.panels.handle('line.dispatch', async (input) => {
+    const l = await ledger()
     try {
-      const result = await dispatchLine(orca, input)
-      await orca.host.call('notifications.show', {
-        title: 'Maestro',
-        body: `已派活 ${input.lineId} → ${input.botName || input.botId}`,
+      const res = await l.call(`/topic/${input.topicId}/dispatch`, {
+        method: 'POST',
+        body: JSON.stringify({
+          lineId: input.lineId,
+          botId: input.botId,
+          botName: input.botName || '',
+          role: input.role || '',
+          spec: input.spec,
+          acceptance: input.acceptance,
+          agent: input.agent || 'pi',
+          projectId: input.projectId,
+          target: input.target || 'worktree',
+          pr: input.pr ?? null,
+          repo: input.repo || '',
+          mode: input.mode || 'bot',
+        }),
       })
-      return { ok: true, ...result }
+      return { ok: true, queued: true, ...res }
     } catch (err) {
-      orca.log(`dispatch failed: ${err.message}`)
+      orca.log(`enqueue failed: ${err.message}`)
       throw Object.assign(new Error(err.message), { code: 'action_failed' })
     }
   })
