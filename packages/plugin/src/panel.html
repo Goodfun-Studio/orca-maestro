@@ -281,12 +281,33 @@ function renderBoard() {
           <button style="padding:2px 10px" onclick="enterTopic('${topic.id}')">
             ${topic.masterChatId ? '进话题' : '交给 master'}
           </button>
+          <button class="danger" style="padding:2px 8px" onclick="removeTopic('${topic.id}','${esc(topic.goal).slice(0, 30)}')">删除</button>
           <span class="tiny muted" style="flex:2" id="tmp-${topic.id}"></span>
         </div>
       </div>`
     }).join('')
     return `<div class="projGroup"><div class="projName">${esc(projectName(pid))}</div>${items}</div>`
   }).join('')
+}
+
+window.removeTopic = async (topicId, goal) => {
+  const ok = confirm(
+    `删除话题「${goal}」？\n\n会同时删除它名下所有线的 worktree（含未提交改动），并清掉台账。\n此操作不可撤销。`
+  )
+  if (!ok) return
+  const slot = $('tmp-' + topicId)
+  if (slot) { slot.className = 'tiny muted'; slot.textContent = '删除中…' }
+  try {
+    const r = await req('topics.remove', { topicId })
+    if (slot) {
+      slot.className = 'tiny ok'
+      slot.textContent = `已删除，清理 ${r.removedWorktrees.length} 个 worktree` +
+        (r.failed?.length ? `，${r.failed.length} 个失败` : '')
+    }
+    refreshTopics()
+  } catch (e) {
+    if (slot) { slot.className = 'tiny err'; slot.textContent = '删除失败：' + e.message }
+  }
 }
 
 window.enterTopic = async (topicId) => {

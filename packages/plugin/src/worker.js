@@ -242,6 +242,22 @@ async function listGroups() {
   return groups
 }
 
+/** 话题级里程碑播报（line 级不播）；受群组 announce 开关控制 */
+async function announceForTopic(topicId, subject, body) {
+  try {
+    const l = await ledger()
+    const { topic } = await l.call(`/topic/${topicId}`)
+    if (!topic?.groupId) return { ok: false, reason: 'no group' }
+    const { groups } = await l.call('/groups')
+    const group = groups.find((g) => g.groupId === topic.groupId)
+    if (!group || group.announce === false) return { ok: false, reason: 'announce off' }
+    const orgId = `group:${group.title}`
+    return await announce(orgId, subject, body)
+  } catch (err) {
+    return { ok: false, reason: err.message }
+  }
+}
+
 /** 往群里发一条（会唤醒收件人；用 master 收，尽量少唤醒） */
 async function announce(orgId, subject, body) {
   try {
@@ -482,20 +498,7 @@ async function pollDispatchQueue(orca) {
           body: JSON.stringify({ workspaceId: res.workspaceId, path: res.path }),
         })
         orca.log(`dispatched ${request.lineId} (master 申报) → ${res.path}`)
-        let topicOrgId = ''
-        try {
-          const { topic } = await l.call(`/topic/${topicId}`)
-          topicOrgId = topic?.orgId || ''
-        } catch {}
-        await announce(
-          topicOrgId,
-          `派活完成：${request.lineId}`,
-          `${request.botName || request.botId}（${request.role}）已开始做 \`${request.lineId}\`：${request.spec.slice(0, 120)}`
-        ).catch(() => {})
-        await orca.host.call('notifications.show', {
-          title: 'Maestro',
-          body: `master 申报的 ${request.lineId} 已派活 → ${request.botName || request.botId}`,
-        })
+        // 线级事件不播报（只在话题级里程碑播报，避免刷屏 + 省 token）
       } catch (err) {
         await l.call(`${base}/fail`, {
           method: 'POST',
@@ -649,6 +652,26 @@ async function openTopicForGroup(orca, { groupId, projectId, goal, boundaries, a
     chatId,
     workers: workers.map((w) => w.botName),
   }
+}
+
+/** 从 master.json 里摘掉一个话题；摘完为空就删文件 */
+async function pruneMasterMarker(botDir, topicId) {
+  if (!botDir) return
+  const file = join(botDir, '.orca-maestro', 'master.json')
+  await withFileLock(file, async () => {
+    const cur = await readJsonFile(file)
+    if (!cur?.topics?.[topicId]) return
+    delete cur.topics[topicId]
+    const rest = Object.keys(cur.topics)
+    if (!rest.length) {
+      await rm(file, { force: true })
+      return
+    }
+    cur.default = cur.default === topicId ? rest[rest.length - 1] : cur.default
+    const tmp = `${file}.tmp-${process.pid}-${Date.now()}`
+    await writeFile(tmp, JSON.stringify(cur, null, 2), { mode: 0o600 })
+    await rename(tmp, file)
+  })
 }
 
 /** 给一个已存在的话题补/取 master chat（旧话题迁移、面板「交给 master」都用它） */
@@ -1014,6 +1037,50 @@ export default async function activate(orca) {
     }
   })
 
+  // 删话题：连带删它的线 worktree，再清台账与 master.json
+  orca.panels.handle('topics.remove', async ({ topicId }) => {
+    const l = await ledger()
+    const { topic, lines } = await l.call(`/topic/${topicId}`)
+    if (!topic) throw Object.assign(new Error(`话题不存在：${topicId}`), { code: 'invalid_params' })
+
+    const removed = []
+    const failed = []
+    // 先删线 worktree（它们都是项目 main 的 child）
+    for (const line of lines || []) {
+      const target = line.path || line.workspaceId
+      if (!target) continue
+      try {
+        const res = await orcaCli(
+          ['worktree', 'rm', '--worktree', `path:${line.path}`, '--force', '--delete-branch', '--json'],
+          120000
+        )
+        if (res?.ok === false) throw new Error(res?.error?.message || 'worktree rm failed')
+        removed.push(line.id)
+      } catch (err) {
+        failed.push(`${line.id}: ${err.message.slice(0, 120)}`)
+      }
+    }
+
+    // 没人再用的 master.json 条目摘掉
+    try {
+      const bots = await l.call('/bots')
+      const master = bots.bots.find((b) => b.botId === topic.masterBotId)
+      if (master) {
+        const dir = await findBotDir(master.botId, master.botName)
+        await pruneMasterMarker(dir, topicId)
+      }
+    } catch {}
+
+    // 删台账目录
+    await rm(join(LEDGER_DIR, topicId), { recursive: true, force: true })
+
+    await orca.host.call('notifications.show', {
+      title: 'Maestro',
+      body: `已删除话题 ${topicId}（清理 ${removed.length} 个 worktree${failed.length ? `，${failed.length} 个失败` : ''}）`,
+    })
+    return { ok: true, topicId, removedWorktrees: removed, failed }
+  })
+
   // 「交给 master」：已有 chat 就直接打开，没有就现开一个（不再建 worktree）
   orca.panels.handle('master.launch', async ({ topicId }) => {
     try {
@@ -1061,7 +1128,9 @@ export default async function activate(orca) {
           body: `${lineId} 已打回 ${res.rejectCount} 次，需要你决定`,
         })
       }
-      await announce(topicId, `打回：${lineId}（第 ${res.rejectCount} 次）`, reason).catch(() => {})
+      if (res.needsOwnerAttention) {
+        await announceForTopic(topicId, `需要你拍板：${lineId} 已打回 ${res.rejectCount} 次`, reason).catch(() => {})
+      }
       return { ok: true, ...res }
     }
     const topic = await l.call(`/topic/${topicId}`).catch(() => null)
@@ -1072,11 +1141,9 @@ export default async function activate(orca) {
         watcherVerdict: watcherVerdict || 'pass',
       }),
     })
-    await announce(
-      topic?.topic?.orgId || '',
-      `验收通过：${lineId}${res.allAccepted ? '（话题完成）' : ''}`,
-      reason
-    ).catch(() => {})
+    if (res.allAccepted) {
+      await announceForTopic(topicId, `话题完成：${topic?.topic?.goal?.slice(0, 40) || topicId}`, reason).catch(() => {})
+    }
     return { ok: true, ...res }
   })
 
